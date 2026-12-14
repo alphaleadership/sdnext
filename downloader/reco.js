@@ -152,11 +152,15 @@ async function txt2img(params) {
 // ============================================================
 async function main() {
   try {
+      const models = await listModels();
+     console.log('Modèles disponibles :', models.map(m => m.title));
+     fs.writeFileSync("./model.txt",models.map(m => m.title).join("\n"))
     // Afficher le modèle actuel
     const current = await getCurrentModel();
     log(`Modèle actuel : ${current}`);
     const prompt=fs.readFileSync("../params.txt","utf-8").split("\n")[0]
     // Générer une image
+    //await setModel('anima-base-aesthetic-merged'); 
     await txt2img({
       prompt: prompt,
       negative_prompt: 'blurry, low quality, watermark',
@@ -178,9 +182,7 @@ async function main() {
     // });
 
     // Exemple : changer de modèle avant de générer
-     const models = await listModels();
-     console.log('Modèles disponibles :', models.map(m => m.title));
-     fs.writeFileSync("./model.txt",models.map(m => m.title).join("\n"))
+   
     // await setModel('nom-du-modele.safetensors');
     // await txt2img({ prompt: '...' });
 

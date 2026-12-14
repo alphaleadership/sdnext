@@ -8,7 +8,7 @@
   },
   "dependencies": {
     "dotenv": "^17.4.2",
-    "express": "^4.19.2",
+    "express": "^4.22.3",
     "https-proxy-agent": "^7.0.4",
     "jpeg-js": "^0.4.4",
     "morgan": "^1.12.1",

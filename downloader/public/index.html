@@ -74,6 +74,26 @@
   #asciiList li.sel .sz { color:#9adcff; }
   #asciiView { margin:0; background:#050505; color:#e8e8e8; border:1px solid #2e2e2e; border-radius:6px; padding:10px; height:430px; overflow:auto; font-family:Consolas, 'Courier New', monospace; font-size:7px; line-height:1; white-space:pre; }
   #asciiView.inv { background:#e8e8e8; color:#111; }
+  .file-actions { display:flex; gap:6px; flex:none; }
+  .file-actions button { margin:0; padding:2px 8px; font-size:0.72em; border-radius:4px; background:#3a3a3a; color:#ccc; }
+  .file-actions button:hover { background:#4a4a4a; }
+  .file-actions button.retry { background:#0d3b22; color:#5ade7c; }
+  .file-actions button.retry:hover { background:#155c36; }
+  .file-actions button.del { background:#4a1318; color:#ff7b83; }
+  .file-actions button.del:hover { background:#6b1c22; }
+  #failedPanel { margin-top:22px; border:1px solid #4a1318; border-radius:8px; padding:12px 14px; background:#242424; }
+  #failedPanel h2 { margin:0 0 10px; font-size:1em; color:#ff7b83; }
+  #failedList { margin:10px 0 0; padding:0; list-style:none; font-size:0.8em; font-family:Consolas, monospace; }
+  #failedList li { padding:3px 0; border-top:1px solid #2e2e2e; color:#bbb; display:flex; justify-content:space-between; gap:10px; align-items:center; }
+  #failedList li .p { color:#888; }
+  #dlHistoryPanel { margin-top:22px; border:1px solid #444; border-radius:8px; padding:12px 14px; background:#242424; }
+  #dlHistoryPanel h2 { margin:0 0 10px; font-size:1em; color:#ccc; }
+  #dlHistoryList { margin:10px 0 0; padding:0; list-style:none; font-size:0.8em; font-family:Consolas, monospace; }
+  #dlHistoryList li { padding:3px 0; border-top:1px solid #2e2e2e; color:#bbb; display:flex; justify-content:space-between; gap:10px; }
+  #dlHistoryList li .p { color:#888; }
+  .sys-metrics { margin-top:10px; padding-top:10px; border-top:1px solid #2e2e2e; }
+  .mem-bar-wrap { background:#333; border-radius:4px; height:8px; overflow:hidden; margin-top:4px; }
+  .mem-bar { height:100%; background:#4f8cff; transition:width 0.3s; }
 </style>
 </head>
 <body>
@@ -146,13 +166,28 @@
       <div class="sys-item"><span class="k">Envois (total) : </span><span class="v" id="sysCount">—</span></div>
       <div class="sys-item"><span class="k">Dernier envoi : </span><span class="v" id="sysLast">—</span></div>
       <div class="sys-item"><span class="k">Flux SSE ouverts : </span><span class="v" id="sysClients">—</span></div>
+      <div class="sys-item"><span class="k">Node : </span><span class="v" id="sysNode">—</span></div>
+      <div class="sys-item"><span class="k">CPU : </span><span class="v" id="sysCpu">—</span></div>
+      <div class="sys-item"><span class="k">Mémoire : </span><span class="v" id="sysMem">—</span></div>
     </div>
+    <div class="mem-bar-wrap"><div class="mem-bar" id="memBar" style="width:0%"></div></div>
     <div class="hint">Dossiers surveillés (les images qui y apparaissent sont envoyées par email) :</div>
     <ul id="folderList"><li class="empty">chargement…</li></ul>
     <div class="hint">Derniers fichiers envoyés :</div>
     <ul id="sentList"><li class="empty">chargement…</li></ul>
     <div class="hint">Fichiers présents dans tosend (en attente d'envoi) :</div>
     <ul id="tosendList"><li class="empty">chargement…</li></ul>
+  </section>
+
+  <section id="failedPanel">
+    <h2>Échecs d'envoi — dossier failed/</h2>
+    <div class="hint">Fichiers que le système n'a pas réussi à envoyer. « Réessayer » les remet dans tosend/.</div>
+    <ul id="failedList"><li class="empty">chargement…</li></ul>
+  </section>
+
+  <section id="dlHistoryPanel">
+    <h2>Historique des téléchargements de modèles</h2>
+    <ul id="dlHistoryList"><li class="empty">chargement…</li></ul>
   </section>
 
   <section id="asciiPanel">
@@ -242,6 +277,18 @@ function renderStatus(s) {
   document.getElementById('sysLast').textContent = last;
   document.getElementById('sysClients').textContent = s.sseClients;
 
+  // Métriques système
+  const sys = s.system;
+  if (sys) {
+    document.getElementById('sysNode').textContent = sys.nodeVersion + ' · ' + sys.platform + ' · ' + sys.cpuCores + ' cœurs';
+    document.getElementById('sysCpu').textContent = sys.cpuPct + '% (load ' + sys.loadAvg.join(' / ') + ')';
+    const memTxt = sys.memRssMB + ' Mo RSS / ' + sys.totalMemMB + ' Mo — libre ' + sys.freeMemMB + ' Mo';
+    document.getElementById('sysMem').textContent = memTxt;
+    const pct = sys.totalMemMB > 0 ? Math.min(100, Math.round((sys.memRssMB / sys.totalMemMB) * 100)) : 0;
+    document.getElementById('memBar').style.width = pct + '%';
+    document.getElementById('memBar').style.background = pct > 85 ? '#ff7b83' : pct > 60 ? '#ffd45b' : '#4f8cff';
+  }
+
   const folderList = document.getElementById('folderList');
   folderList.textContent = '';
   (s.folders || []).forEach(f => {
@@ -270,6 +317,22 @@ function renderStatus(s) {
     sentList.appendChild(li);
   });
   if (!items.length) sentList.innerHTML = '<li class="empty">aucun envoi pour le moment</li>';
+
+  // Historique des téléchargements
+  const dlList = document.getElementById('dlHistoryList');
+  dlList.textContent = '';
+  const dls = (s.downloadHistory || []).slice(-8).reverse();
+  dls.forEach(d => {
+    const li = document.createElement('li');
+    const name = document.createElement('span');
+    name.textContent = d.repoId + ' — ' + d.files.length + ' fichier(s), ' + fmt(d.totalBytes);
+    const dt = document.createElement('span');
+    dt.className = 'p';
+    dt.textContent = d.at ? new Date(d.at).toLocaleString('fr-FR') : '';
+    li.append(name, dt);
+    dlList.appendChild(li);
+  });
+  if (!dls.length) dlList.innerHTML = '<li class="empty">aucun téléchargement pour le moment</li>';
 }
 
 async function refreshStatus() {
@@ -290,7 +353,22 @@ function renderTosend(data) {
     const meta = document.createElement('span');
     meta.className = 'p';
     meta.textContent = fmt(f.bytes) + ' — ' + new Date(f.mtime).toLocaleTimeString('fr-FR', { hour12: false });
-    li.append(name, meta);
+    const actions = document.createElement('span');
+    actions.className = 'file-actions';
+    const del = document.createElement('button');
+    del.className = 'del';
+    del.textContent = 'Supprimer';
+    del.title = 'Retirer de tosend sans l\'envoyer';
+    del.addEventListener('click', async () => {
+      if (!confirm('Supprimer ' + f.name + ' de tosend ?')) return;
+      try {
+        const r = await fetch('/api/tosend/' + encodeURIComponent(f.name), { method: 'DELETE' });
+        if (r.ok) { log('Supprimé de tosend : ' + f.name, 'warn'); refreshTosend(); refreshStatus(); }
+        else log('Échec suppression : ' + f.name, 'error');
+      } catch (e) { log('Erreur réseau suppression : ' + e.message, 'error'); }
+    });
+    actions.appendChild(del);
+    li.append(name, meta, actions);
     list.appendChild(li);
   });
   if (!files.length) list.innerHTML = '<li class="empty">dossier vide</li>';
@@ -300,6 +378,57 @@ async function refreshTosend() {
   try {
     const res = await fetch('/api/tosend');
     if (res.ok) renderTosend(await res.json());
+  } catch (_) {}
+}
+
+// ---------- Liste des échecs (failed/) ----------
+function renderFailed(data) {
+  const list = document.getElementById('failedList');
+  list.textContent = '';
+  const files = (data && data.files) || [];
+  files.forEach(f => {
+    const li = document.createElement('li');
+    const name = document.createElement('span');
+    name.textContent = f.name;
+    const meta = document.createElement('span');
+    meta.className = 'p';
+    meta.textContent = fmt(f.bytes) + ' — ' + new Date(f.mtime).toLocaleString('fr-FR');
+    const actions = document.createElement('span');
+    actions.className = 'file-actions';
+    const retry = document.createElement('button');
+    retry.className = 'retry';
+    retry.textContent = 'Réessayer';
+    retry.title = 'Remettre le fichier dans tosend pour un nouvel envoi';
+    retry.addEventListener('click', async () => {
+      try {
+        const r = await fetch('/api/failed/' + encodeURIComponent(f.name) + '/retry', { method: 'POST' });
+        const body = await r.json().catch(() => ({}));
+        if (r.ok) { log('Réessai programmé : ' + f.name + ' -> tosend/' + (body.retried || ''), 'ok'); refreshFailed(); refreshTosend(); refreshStatus(); }
+        else log('Échec réessai : ' + (body.error || r.status), 'error');
+      } catch (e) { log('Erreur réseau réessai : ' + e.message, 'error'); }
+    });
+    const del = document.createElement('button');
+    del.className = 'del';
+    del.textContent = 'Supprimer';
+    del.addEventListener('click', async () => {
+      if (!confirm('Supprimer définitivement ' + f.name + ' ?')) return;
+      try {
+        const r = await fetch('/api/failed/' + encodeURIComponent(f.name), { method: 'DELETE' });
+        if (r.ok) { log('Supprimé de failed : ' + f.name, 'warn'); refreshFailed(); }
+        else log('Échec suppression : ' + f.name, 'error');
+      } catch (e) { log('Erreur réseau suppression : ' + e.message, 'error'); }
+    });
+    actions.append(retry, del);
+    li.append(name, meta, actions);
+    list.appendChild(li);
+  });
+  if (!files.length) list.innerHTML = '<li class="empty">aucun échec — tout part bien</li>';
+}
+
+async function refreshFailed() {
+  try {
+    const res = await fetch('/api/failed');
+    if (res.ok) renderFailed(await res.json());
   } catch (_) {}
 }
 
@@ -612,8 +741,9 @@ document.getElementById('asciiLimit').addEventListener('change', refreshAscii);
 
 refreshStatus();
 refreshTosend();
+refreshFailed();
 refreshAscii();
-setInterval(() => { refreshStatus(); refreshTosend(); refreshAscii(); }, 5000);
+setInterval(() => { refreshStatus(); refreshTosend(); refreshFailed(); refreshAscii(); }, 5000);
 </script>
 </body>
 </html>
