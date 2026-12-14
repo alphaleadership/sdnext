@@ -14,6 +14,8 @@ knobs that differ from the native-loader defaults:
   error since Anima is Cosmos 2.0 only.
 - ``num_layers`` comes from the block indices in the file, so depth-expanded
   finetunes (Anima-2.9B: 40 blocks) load against the 28-layer base config.
+- Merges exported from a diffusers transformer already use the target names, so
+  the single-file converter only runs on Comfy/LDM-style state dicts.
 - All other knobs (prefixes, ``acceptable_missing`` buffers) use the defaults
   from :mod:`pipelines.native_transformer`.
 
@@ -52,9 +54,21 @@ def text_conditioner_config(config: dict) -> dict:
     return {TEXT_CONDITIONER_KEYS.get(key, key): value for key, value in config.items() if key not in ('use_layer_norm', 'min_sequence_length')}
 
 
+def convert_transformer(state_dict: dict) -> dict:
+    """Convert Comfy/LDM keys to diffusers names, leaving diffusers exports as-is.
+
+    A merge written from a diffusers transformer already carries the target
+    names (``transformer_blocks.*``); running the single-file converter on those
+    prefixes every key instead of renaming it.
+    """
+    if any(key.startswith('transformer_blocks.') for key in state_dict):
+        return state_dict
+    return convert_cosmos_transformer_checkpoint_to_diffusers(state_dict)
+
+
 ANIMA_SPEC = TransformerSpec(
     cls=diffusers.CosmosTransformer3DModel,
-    converter=convert_cosmos_transformer_checkpoint_to_diffusers,
+    converter=convert_transformer,
     siblings={
         'llm_adapter': SiblingSpec(
             subfolder='llm_adapter',
