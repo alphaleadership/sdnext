@@ -436,6 +436,8 @@ app.post('/api/download', async (req, res) => {
       files: completedFiles,
       totalBytes: completedFiles.reduce((sum, f) => sum + f.bytes, 0),
     };
+    // Historique persisté des téléchargements (comme le compteur d'envois)
+    pushDownloadHistory(summary);
     broadcast({ type: 'done', summary });
   } catch (err) {
     clearProgressLine();
@@ -535,18 +537,87 @@ function nextSeq() {
 }
 
 // ============================================================
+// HISTORIQUE DES TÉLÉCHARGEMENTS — persisté dans downloads-history.json
+// ============================================================
+const DOWNLOADS_FILE = path.join(__dirname, 'downloads-history.json');
+const DOWNLOADS_HISTORY_LIMIT = 30;
+let downloadHistory = [];
+
+function loadDownloadHistory() {
+  try {
+    if (fs.existsSync(DOWNLOADS_FILE)) {
+      const raw = JSON.parse(fs.readFileSync(DOWNLOADS_FILE, 'utf8'));
+      downloadHistory = Array.isArray(raw) ? raw.slice(-DOWNLOADS_HISTORY_LIMIT) : [];
+    }
+  } catch (e) {
+    log(`ERREUR lecture historique téléchargements : ${e.message}`, 'error');
+    downloadHistory = [];
+  }
+}
+
+function pushDownloadHistory(summary) {
+  const entry = { ...summary, at: new Date().toISOString() };
+  downloadHistory.push(entry);
+  if (downloadHistory.length > DOWNLOADS_HISTORY_LIMIT) downloadHistory.shift();
+  try {
+    const tmp = `${DOWNLOADS_FILE}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(downloadHistory, null, 2));
+    fs.renameSync(tmp, DOWNLOADS_FILE);
+  } catch (e) {
+    log(`ERREUR sauvegarde historique téléchargements : ${e.message}`, 'warn');
+  }
+}
+
+loadDownloadHistory();
+
+// ============================================================
 // STATUS SYSTÈME — exposé à l'interface via GET /api/status
 // et poussé en SSE (événement 'status') à chaque changement
 // ============================================================
 
-function folderStats(folder) {
+function folderStats(folder, depth = 0) {
   let pending = 0;
   try {
     for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
-      if (entry.isFile() && EXTENSIONS.includes(path.extname(entry.name).toLowerCase())) pending++;
+      const fullPath = path.join(folder, entry.name);
+      if (entry.isDirectory()) {
+        if (depth < SCAN_MAX_DEPTH) pending += folderStats(fullPath, depth + 1).pending;
+      } else if (EXTENSIONS.includes(path.extname(entry.name).toLowerCase())) {
+        pending++;
+      }
     }
   } catch (_) {}
   return { path: folder, exists: fs.existsSync(folder), pending };
+}
+
+// ============================================================
+// MÉTRIQUES SYSTÈME — mémoire, charge CPU moyenne, plateforme
+// ============================================================
+const os = require('os');
+let lastCpuUsage = process.cpuUsage();
+let lastCpuTime = Date.now();
+
+function systemMetrics() {
+  const now = Date.now();
+  const cpu = process.cpuUsage(lastCpuUsage);
+  const elapsedMs = now - lastCpuTime;
+  lastCpuUsage = process.cpuUsage();
+  lastCpuTime = now;
+  // Pourcentage CPU sur la période écoulée (tous cœurs confondus, 0-100+)
+  const cpuPct = elapsedMs > 0 ? ((cpu.user + cpu.system) / 1000 / elapsedMs) * 100 : 0;
+  const mem = process.memoryUsage();
+  return {
+    nodeVersion: process.version,
+    platform: `${os.platform()} ${os.arch()}`,
+    cpuCores: os.cpus().length,
+    cpuPct: Math.round(cpuPct * 10) / 10,
+    loadAvg: os.loadavg().map(v => Math.round(v * 100) / 100),
+    memRssMB: Math.round(mem.rss / 1048576),
+    memHeapMB: Math.round(mem.heapUsed / 1048576),
+    memExternalMB: Math.round(mem.external / 1048576),
+    totalMemMB: Math.round(os.totalmem() / 1048576),
+    freeMemMB: Math.round(os.freemem() / 1048576),
+  };
 }
 
 function buildStatus() {
@@ -558,6 +629,8 @@ function buildStatus() {
     sentHistory: sentHistory.slice(-20),
     folders: WATCH_FOLDER.map(folderStats),
     sseClients: clients.length,
+    downloadHistory: downloadHistory.slice(-10),
+    system: systemMetrics(),
   };
 }
 
@@ -845,6 +918,77 @@ app.get('/api/tosend', (req, res) => {
   res.json({ dir: TOSEND_DIR, files });
 });
 
+// Supprime un fichier en attente dans tosend (nom de fichier simple exigé)
+app.delete('/api/tosend/:name', (req, res) => {
+  const name = req.params.name;
+  if (!name || path.basename(name) !== name) return res.status(400).json({ error: 'Nom invalide' });
+  const filePath = path.join(TOSEND_DIR, name);
+  if (!filePath.startsWith(TOSEND_DIR + path.sep)) return res.status(400).json({ error: 'Nom invalide' });
+  try {
+    fs.unlinkSync(filePath);
+    logBroadcast(`Fichier supprimé de tosend : ${name}`, 'warn');
+    broadcastStatus();
+    res.json({ deleted: name });
+  } catch (e) {
+    res.status(404).json({ error: e.code === 'ENOENT' ? 'Fichier introuvable' : e.message });
+  }
+});
+
+// ============================================================
+// GESTION DES ÉCHECS — dossier failed/ : lister, réessayer, supprimer
+// ============================================================
+const FAILED_DIR = path.join(__dirname, 'failed');
+
+function listDir(dir) {
+  try {
+    return fs.readdirSync(dir, { withFileTypes: true })
+      .filter(e => e.isFile())
+      .map(e => {
+        const st = fs.statSync(path.join(dir, e.name));
+        return { name: e.name, bytes: st.size, mtime: st.mtime };
+      })
+      .sort((a, b) => new Date(b.mtime) - new Date(a.mtime));
+  } catch (_) { return []; }
+}
+
+app.get('/api/failed', (req, res) => {
+  res.json({ dir: FAILED_DIR, files: listDir(FAILED_DIR) });
+});
+
+// Remet un fichier failed/ dans tosend/ pour retenter l'envoi
+app.post('/api/failed/:name/retry', (req, res) => {
+  const name = req.params.name;
+  if (!name || path.basename(name) !== name) return res.status(400).json({ error: 'Nom invalide' });
+  const src = path.join(FAILED_DIR, name);
+  if (!src.startsWith(FAILED_DIR + path.sep)) return res.status(400).json({ error: 'Nom invalide' });
+  if (!fs.existsSync(src)) return res.status(404).json({ error: 'Fichier introuvable dans failed/' });
+  fs.mkdirSync(TOSEND_DIR, { recursive: true });
+  let dest = path.join(TOSEND_DIR, name);
+  let n = 1;
+  const ext = path.extname(name);
+  while (fs.existsSync(dest)) dest = path.join(TOSEND_DIR, `${path.basename(name, ext)}-${n++}${ext}`);
+  fs.renameSync(src, dest);
+  // Le watcher reprendra le fichier au prochain scan
+  seen.delete(dest);
+  logBroadcast(`Fichier remis en file d'envoi : ${name} -> tosend/${path.basename(dest)}`, 'ok');
+  broadcastStatus();
+  res.json({ retried: path.basename(dest) });
+});
+
+app.delete('/api/failed/:name', (req, res) => {
+  const name = req.params.name;
+  if (!name || path.basename(name) !== name) return res.status(400).json({ error: 'Nom invalide' });
+  const filePath = path.join(FAILED_DIR, name);
+  if (!filePath.startsWith(FAILED_DIR + path.sep)) return res.status(400).json({ error: 'Nom invalide' });
+  try {
+    fs.unlinkSync(filePath);
+    logBroadcast(`Fichier supprimé de failed : ${name}`, 'warn');
+    res.json({ deleted: name });
+  } catch (e) {
+    res.status(404).json({ error: e.code === 'ENOENT' ? 'Fichier introuvable' : e.message });
+  }
+});
+
 // Erreurs du body-parser (ex: upload trop gros) renvoyées en JSON, pas en HTML
 app.use((err, req, res, next) => {
   if (err && err.type === 'entity.too.large') {
@@ -1106,6 +1250,26 @@ function sendViaResend(fileName, imageBuffer, mimeType) {
     req.end();
   });
 }
+
+// Envoi avec retry automatique : 3 tentatives, backoff exponentiel (2s, 4s).
+// Les erreurs 4xx (sauf 429) ne sont pas retentées (inutile : config ou payload invalide).
+const SEND_MAX_RETRIES = 3;
+async function sendViaResendWithRetry(fileName, buffer, mimeType) {
+  let lastErr;
+  for (let attempt = 1; attempt <= SEND_MAX_RETRIES; attempt++) {
+    try {
+      return await sendViaResend(fileName, buffer, mimeType);
+    } catch (err) {
+      lastErr = err;
+      const is4xx = /HTTP 4\d\d/.test(err.message) && !/HTTP 429/.test(err.message);
+      if (is4xx || attempt === SEND_MAX_RETRIES) throw err;
+      const delay = 2000 * attempt; // 2s, 4s
+      log(`Échec envoi ${fileName} (tentative ${attempt}/${SEND_MAX_RETRIES}) : ${err.message} — nouvel essai dans ${delay / 1000}s`, 'warn');
+      await new Promise(r => setTimeout(r, delay));
+    }
+  }
+  throw lastErr;
+}
  
 async function processFile(filePath) {
     log(`Traitement de : ${path.basename(filePath)}`);
@@ -1189,7 +1353,7 @@ async function processFile(filePath) {
         const sendName = formatSendName(fileName, seq);
 
         // 4. Envoi via Resend
-       const data = await sendViaResend(sendName, fileBuffer, mimeType);
+       const data = await sendViaResendWithRetry(sendName, fileBuffer, mimeType);
 
         // 5. Envoi réussi : on incrémente et on sauvegarde le JSON
         counter = saveCounter({
@@ -1294,7 +1458,12 @@ async function waitForFileReady(filePath) {
     return false;
 }
 
-function scanFolder(folder) {
+// Profondeur max de récursion dans les dossiers surveillés (évite les
+// arborescences infinies type node_modules ou .git imbriqués)
+const SCAN_MAX_DEPTH = Number(process.env.SCAN_MAX_DEPTH) || 10;
+
+function scanFolder(folder, depth = 0) {
+  if (depth > SCAN_MAX_DEPTH) return;
   let entries;
   try {
     entries = fs.readdirSync(folder, { withFileTypes: true });
@@ -1306,7 +1475,7 @@ function scanFolder(folder) {
   for (const entry of entries) {
     const fullPath = path.join(folder, entry.name);
     if (entry.isDirectory()) {
-      scanFolder(fullPath);
+      scanFolder(fullPath, depth + 1);
     } else if (EXTENSIONS.includes(path.extname(entry.name).toLowerCase())) {
       if (seen.has(fullPath)) continue;
       seen.add(fullPath);
@@ -1317,8 +1486,27 @@ function scanFolder(folder) {
     }
   }
 }
+
+// Debounce par dossier : un timer indépendant par dossier surveillé,
+// sinon le timer global est écrasé par chaque appel et seul le dernier
+// dossier de WATCH_FOLDER est effectivement scanné.
+const scanTimers = new Map();
+
+function scheduleScan(folder) {
+  if (scanTimers.has(folder)) clearTimeout(scanTimers.get(folder));
+  const timer = setTimeout(() => {
+    scanTimers.delete(folder);
+    scanFolder(folder);
+  }, 500);
+  if (timer.unref) timer.unref();
+  scanTimers.set(folder, timer);
+}
  
 function init() {
+  // Validation des variables d'environnement requises pour l'envoi d'emails
+  if (!RESEND_API_KEY) log('ATTENTION : variable rskey absente du .env — les envois d\'email échoueront.', 'warn');
+  if (!EMAIL_TO) log('ATTENTION : variable dest absente du .env — aucun destinataire configuré.', 'warn');
+
   WATCH_FOLDER.forEach((FOLDER)=>{
  if (!fs.existsSync(FOLDER)) {
   fs.mkdirSync(FOLDER)
@@ -1344,7 +1532,7 @@ function init() {
   log(`Surveillance de : ${FOLDER}`);
   log(`Envoi vers : ${EMAIL_TO}`);
  
-  setInterval(() => scanFolder(FOLDER), POLL_INTERVAL_MS);
+  setInterval(() => scheduleScan(FOLDER), POLL_INTERVAL_MS);
   })
  
 }
@@ -1352,11 +1540,21 @@ function init() {
 init();
 
 const PORT = Number(process.env.PORT) || 3939;
-const server = app.listen(PORT, () => {
-  log(`Interface disponible sur http://localhost:${PORT}`, 'ok');
+// Par défaut, on n'écoute que sur localhost : le serveur manipule des tokens
+// HF et une clé API Resend, il ne doit pas être exposé sur le réseau local.
+// HOST=0.0.0.0 pour ouvrir explicitement.
+const HOST = process.env.HOST || '127.0.0.1';
+const server = app.listen(PORT, HOST, () => {
+  log(`Interface disponible sur http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT}`, 'ok');
+  if (HOST === '0.0.0.0') log('ATTENTION : le serveur écoute sur toutes les interfaces (HOST=0.0.0.0).', 'warn');
   const { url, source } = resolveProxyUrl(null);
   if (url) log(`Proxy système détecté (${source}): ${url}`);
   broadcastStatus();
+});
+
+// Health check léger pour supervision externe (reverse-proxy, monitoring...)
+app.get('/api/health', (req, res) => {
+  res.json({ ok: true, ts: Date.now(), uptime: Math.round((Date.now() - serverStartedAt) / 1000) });
 });
 
 // Arrêt gracieux : on ferme le serveur HTTP avant de quitter
