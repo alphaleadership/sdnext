@@ -37,7 +37,7 @@ processed = None # last known processed results
 
 
 class Processed:
-    def __init__(self, p: StableDiffusionProcessing, images_list, seed=-1, info=None, all_prompts=None, all_negative_prompts=None, all_seeds=None, index_of_first_image=0, infotexts=None, comments="", binary=None, audio=None):
+    def __init__(self, p: StableDiffusionProcessing, images_list, seed=-1, info=None, all_prompts=None, all_negative_prompts=None, all_seeds=None, index_of_first_image=0, infotexts=None, comments="", binary=None, audio=None, images_raw=None):
         self.sd_model_hash = getattr(shared.sd_model, 'sd_model_hash', '') if shared.sd_loaded is not None else ''
 
         self.prompt = p.prompt or ''
@@ -48,6 +48,7 @@ class Processed:
 
         self.bytes = binary
         self.images = images_list
+        self.raw = images_raw
         self.width = p.width if hasattr(p, 'width') else (self.images[0].width if len(self.images) > 0 else 0)
         self.height = p.height if hasattr(p, 'height') else (self.images[0].height if len(self.images) > 0 else 0)
 
@@ -137,6 +138,7 @@ def process_images(p: StableDiffusionProcessing) -> Processed | None:
     debug(f'Process images: class={p.__class__.__name__} {vars(p)}')
     if shared.sd_model is None:
         log.warning('Aborted: op=process model not loaded')
+        shared.state.fail('model not loaded')
         return None
     if not hasattr(shared.sd_model, 'sd_checkpoint_info'):
         log.error('Aborted: op=process incomplete model')
@@ -301,19 +303,20 @@ def apply_request_options(p):
             p.override_settings.setdefault(key, value)
 
 
-def process_samples(p: StableDiffusionProcessing, samples, skip_postprocess_image: bool = False):
+def process_samples(p: StableDiffusionProcessing, samples, skip_postprocess_image: bool = False, save_only: bool = False):
+    """Finish a batch of samples: detailer, corrections, script hooks, grading, resize, infotext and save; `save_only` is for images that already went through it once."""
     out_images = []
     out_infotexts = []
     if not isinstance(samples, list):
         return samples, []
     for i, sample in enumerate(samples):
-        debug(f'Processing result: index={i+1}/{len(samples)}')
+        debug(f'Processing result: index={i+1}/{len(samples)} sample={type(sample)}')
+        sample = validate_sample(sample)
         p.batch_index = i
         if isinstance(sample, Image.Image) or (isinstance(sample, list) and isinstance(sample[0], Image.Image)):
             image = sample
             sample = np.array(sample)
         else:
-            sample = validate_sample(sample)
             image = Image.fromarray(sample)
 
         if isinstance(image, list):
@@ -321,7 +324,7 @@ def process_samples(p: StableDiffusionProcessing, samples, skip_postprocess_imag
                 log.warning(f'Processing: images={image} contains multiple images using first one only')
             image = image[0]
 
-        if not shared.state.interrupted and not shared.state.skipped:
+        if not shared.state.interrupted and not shared.state.skipped and not save_only:
 
             if p.detailer_enabled:
                 p.ops.append('detailer')
@@ -424,7 +427,7 @@ def process_samples(p: StableDiffusionProcessing, samples, skip_postprocess_imag
 
         info = create_infotext(p, p.prompts, p.seeds, index=i)
         if get_opt(p, 'samples_save') and not p.do_not_save_samples and p.outpath_samples is not None:
-            saved_path, _, _ = images.save_image(image, p.outpath_samples, "", p.seeds[i], p.prompts[i], get_opt(p, 'samples_format'), info=info, p=p) # main save image
+            saved_path, _, _ = images.save_image(image, p.outpath_samples, "", p.seeds[i], p.prompts[i], get_opt(p, 'samples_format'), info=info, p=p, raw=samples[i]) # main save image
             if saved_path:
                 image.already_saved_as = saved_path
 
@@ -583,7 +586,7 @@ def process_images_inner(p: StableDiffusionProcessing) -> Processed:
             shared.sd_model = sd_models.set_diffuser_pipe(shared.sd_model, sd_models.DiffusersTaskType.TEXT_2_IMAGE)
 
         t2 = time.time()
-        timer.process.add('process', t2 - t1)
+        timer.process.add('process', t2 - t1, include_total=False)
 
         p.color_corrections = None
         index_of_first_image = 0
@@ -606,6 +609,7 @@ def process_images_inner(p: StableDiffusionProcessing) -> Processed:
     results = get_processed(
         p,
         images_list=output_images,
+        images_raw=samples,
         binary=output_binary,
         seed=p.all_seeds[0],
         info=infotexts[0] if len(infotexts) > 0 else '',
@@ -621,7 +625,9 @@ def process_images_inner(p: StableDiffusionProcessing) -> Processed:
     timer.process.record('post')
     p.ops = list(set(p.ops))
     t3 = time.time()
-    timer.process.add('wall', t3 - t0)
+    wall_time = t3 - t0
+    timer.process.add('wall', wall_time, include_total=False)
+    timer.process.set_total(wall_time)
 
     if not p.disable_extra_networks:
         its = (p.steps * len(output_images)) / (t2 - t1)

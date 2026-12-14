@@ -4,7 +4,6 @@ import numpy as np
 import torch
 from modules import shared, devices, errors, sd_models, sd_models_utils, sd_vae
 from modules.logger import log
-from modules.vae import sd_vae_taesd
 
 
 debug = os.environ.get('SD_VAE_DEBUG', None) is not None
@@ -95,7 +94,7 @@ def full_vae_decode(latents, model, use_job=True):
         sd_models.move_model(model.vae, devices.device)
 
     # sd_models.set_vae_options(model, vae=None, op='decode') # set during model load
-    upcast = (model.vae.dtype == torch.float16) and (getattr(model.vae.config, 'force_upcast', False) or shared.opts.no_half_vae)
+    upcast = (model.vae.dtype in (torch.float16, torch.bfloat16)) and (getattr(model.vae.config, 'force_upcast', False) or shared.opts.no_half_vae)
     if upcast:
         if hasattr(model, 'upcast_vae'): # this is done by diffusers automatically if output_type != 'latent'
             model.upcast_vae()
@@ -132,10 +131,6 @@ def full_vae_decode(latents, model, use_job=True):
             latents = latents.to(devices.dtype_vae)
         else:
             latents = latents.to(next(iter(model.vae.post_quant_conv.parameters())).dtype)
-        # if getattr(model.vae.post_quant_conv, "bias", None) is not None:
-            # model.vae.post_quant_conv.bias = torch.nn.Parameter(model.vae.post_quant_conv.bias.to(devices.device), requires_grad=False)
-        # if getattr(model.vae.post_quant_conv, "weight", None) is not None:
-            # model.vae.post_quant_conv.weight = torch.nn.Parameter(model.vae.post_quant_conv.weight.to(devices.device), requires_grad=False)
     else:
         latents = latents.to(model.vae.dtype)
 
@@ -185,7 +180,7 @@ def full_vae_encode(image, model=None):
     log_debug(f'Encode vae="{vae_name}" dtype={model.vae.dtype} upcast={model.vae.config.get("force_upcast", None)}')
 
     sd_models.set_vae_options(model, vae=None, op='encode')
-    upcast = (model.vae.dtype == torch.float16) and (getattr(model.vae.config, 'force_upcast', False) or shared.opts.no_half_vae)
+    upcast = (model.vae.dtype in (torch.float16, torch.bfloat16)) and (getattr(model.vae.config, 'force_upcast', False) or shared.opts.no_half_vae)
     if upcast:
         if hasattr(model, 'upcast_vae'): # this is done by diffusers automatically if output_type != 'latent'
             model.upcast_vae()
@@ -205,6 +200,7 @@ def full_vae_encode(image, model=None):
 
 
 def taesd_vae_decode(latents):
+    from modules.vae import sd_vae_taesd
     t0 = time.time()
     if len(latents) == 0:
         return []
@@ -237,7 +233,7 @@ def vae_postprocess(tensor, model, output_type='np'):
                 try:
                     with np.errstate(all='raise'):
                         images = model.video_processor.postprocess_video(tensor, output_type='pil')
-                except (Exception, FloatingPointError) as e:
+                except Exception as e:
                     amin, amax = tensor.min().item(), tensor.max().item()
                     log.warning(f'VAE postprocess: type=video tensor={tensor.shape}:{tensor.device}:{tensor.dtype} min={amin} max={amax} error="{e}"')
                     images = tensor
@@ -251,7 +247,7 @@ def vae_postprocess(tensor, model, output_type='np'):
                 try:
                     with np.errstate(all='raise'):
                         images = model.image_processor.postprocess(tensor, output_type=output_type)
-                except (Exception, FloatingPointError) as e:
+                except Exception as e:
                     amin, amax = tensor.min().item(), tensor.max().item()
                     log.warning(f'VAE postprocess: type=image tensor={tensor.shape}:{tensor.device}:{tensor.dtype} min={amin} max={amax} error="{e}"')
                     images = tensor
@@ -283,7 +279,7 @@ def vae_postprocess(tensor, model, output_type='np'):
                         images = (images - images.min()) / (images.max() - images.min()) # naive normalization
                     if output_type == "pil":
                         images = model.numpy_to_pil(images)
-                except (Exception, FloatingPointError) as e:
+                except Exception as e:
                     amin, amax = images.min().item(), images.max().item()
                     log.warning(f'VAE postprocess: type=fallback tensor={images.shape}:{images.device}:{images.dtype} min={amin} max={amax} error="{e}"')
                     if debug:
@@ -379,6 +375,7 @@ def vae_encode(image, model):
     jobid = shared.state.begin('VAE Encode')
     from modules.image import convert
     if shared.state.interrupted or shared.state.skipped:
+        shared.state.end(jobid)
         return []
     if model is None:
         model = shared.sd_model
@@ -386,6 +383,7 @@ def vae_encode(image, model):
         model = model.pipe
     if not hasattr(model, 'vae'):
         log.error('VAE not found in model')
+        shared.state.end(jobid)
         return []
     tensor = convert.to_tensor(image.convert("RGB")).unsqueeze(0).to(devices.device, devices.dtype_vae)
     tensor = tensor * 2 - 1
@@ -421,3 +419,10 @@ def reprocess(gallery):
             outputs.append(i0)
         outputs.append(i1)
     return outputs
+
+
+def vae_preview_unload():
+    from modules.vae import sd_vae_taesd
+    from modules.vae import sd_vae_micro
+    sd_vae_taesd.unload()
+    sd_vae_micro.unload()

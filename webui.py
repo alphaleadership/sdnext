@@ -25,6 +25,7 @@ import modules.gr_tempdir
 import modules.modeldata
 import modules.extensions
 import modules.modelloader
+import modules.sd_offload_state
 import modules.sd_checkpoint
 import modules.sd_samplers
 import modules.scripts_manager
@@ -50,6 +51,7 @@ import modules.textual_inversion
 import modules.script_callbacks
 import modules.api.middleware
 import modules.scheduler
+import modules.onnx_impl
 
 
 if not modules.loader.initialized:
@@ -77,7 +79,8 @@ fastapi_args = {
 
 def initialize():
     log.debug('Initializing: modules')
-    from concurrent.futures import ThreadPoolExecutor, as_completed
+    from concurrent.futures import as_completed
+    from modules.concurrency import get_executor
     from modules.models_hf import hf_init
     hf_init()
 
@@ -106,7 +109,7 @@ def initialize():
         modules.modelloader.load_upscalers()
 
     scans = [_scan_vae, _scan_unet, _scan_te, _scan_models, _scan_lora, _scan_upscalers]
-    with ThreadPoolExecutor(max_workers=len(scans), thread_name_prefix='sdnext-scan') as pool:
+    with get_executor(max_workers=len(scans), thread_name_prefix='sdnext-scan') as pool:
         futures = {pool.submit(fn): fn.__name__ for fn in scans}
         for future in as_completed(futures):
             name = futures[future]
@@ -124,6 +127,9 @@ def initialize():
 
     modules.detailer.initialize()
     timer.startup.record("detailer")
+
+    modules.onnx_impl.initialize_onnx()
+    timer.startup.record("onnx")
 
     modules.extensions.list_extensions()
     timer.startup.record("extensions")
@@ -387,6 +393,7 @@ def get_paths():
 
 
 def start_ui():
+    log.debug(f'Server scan: threads={shared.max_workers}')
     log.debug('UI start sequence')
     log.debug(f'UI image support: kanvas={version.get("kanvas", "unknown")}')
     modules.script_callbacks.before_ui_callback()
@@ -536,8 +543,8 @@ def webui(restart=False, _exit=False, profiler=None):
         log.info(f"Server startup: {timer.startup.summary(min_time=0)}")
         modules.errors._profiler = profiler # pylint: disable=protected-access
     else:
-        timer.startup.add('launch', timer.launch.get_total())
-        timer.startup.add('installer', timer.init.get_total())
+        timer.startup.add('launch', timer.launch.get_total(), include_total=False)
+        timer.startup.add('installer', timer.init.get_total(), include_total=False)
         log.info(f"Server startup: {timer.startup.summary()}")
     timer.startup.reset()
 

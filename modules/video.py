@@ -33,7 +33,7 @@ def save_video_frames(video_writer: VideoWriter, frames):
         video_writer.write(frame)
 
 
-def resolve_codec(video_type: str, mp4_codec: str | None, mp4_opt: str | None) -> tuple[str, str]:
+def resolve_codec(video_type: str, mp4_codec: str | None, mp4_opt: str | None) -> tuple[str, str | None]:
     """Encoder and options for a save: an explicit codec wins over the label; unset options take the codec's preset, '' means none."""
     codec = mp4_codec if mp4_codec is not None else codec_from_video_type(video_type)
     if mp4_opt is None:
@@ -306,3 +306,22 @@ def get_video_metadata(video):
     except Exception as e:
         log.warning(f'Video metadata: file="{video}" {e}')
         return {}
+
+
+def write_video_audio(filepath: str, writer) -> bool:
+    from modules.video_models.video_utils import check_av
+    av = check_av()
+    if av is None:
+        return False
+    try:
+        with av.open(filepath) as container:
+            if not container.streams.audio:
+                return False
+            stream = container.streams.audio[0]
+            sample_rate = stream.codec_context.sample_rate
+            layout = stream.layout.name if stream.layout is not None else 'stereo'
+            writer.write_audio({'sr': sample_rate, 'layout': layout, 'frames': container.decode(stream)}, sample_rate)
+        return True
+    except Exception as e:
+        log.error(f'Audio: file="{filepath}" mux failed: {e}')
+        return False

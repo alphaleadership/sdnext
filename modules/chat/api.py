@@ -1,8 +1,10 @@
 """Typed API contracts and session routes for the optional chat feature."""
 
+import asyncio
 import json
 import sqlite3
 import uuid
+from contextvars import copy_context
 from datetime import datetime, timezone
 from html import escape
 from typing import Any, Literal
@@ -15,6 +17,7 @@ from pydantic import BaseModel, Field, ValidationError
 from modules import progress, shared
 from modules.api import control as api_control
 from modules.chat import artifacts, commands, db
+from modules.concurrency import get_executor
 from modules.logger import log
 
 
@@ -31,10 +34,11 @@ ServerEndpointAlias = Literal[
 OperationStatus = Literal['running', 'completed', 'failed', 'cancelled']
 
 _session_state = {'initialization_failed': False}
+_upload_executor = get_executor(1, thread_name_prefix='chat-upload')
 
 
 def is_enabled():
-    return shared.opts.chat_enabled and not _session_state['initialization_failed']
+    return not _session_state['initialization_failed']
 
 
 class ResChatStatus(BaseModel):
@@ -251,7 +255,7 @@ def get_session(session_id: str):
     try:
         return ResSessionDetail(
             session=session,
-            messages=db.list_messages(session_id),
+            messages=db.list_messages(session_id, recent=True),
             operations=db.list_operations(session_id),
             artifacts=_public_artifacts(session_id),
         )
@@ -299,11 +303,6 @@ def import_control_settings(
         name: value for name, value in validated.items()
         if value != defaults.get(name, api_control.ReqControl.model_fields[name].default)
     }
-    drafts = dict(session.get('drafts') or {})
-    image_draft = dict(drafts.get('image') or {})
-    previous_revision = db.get_settings_revision(session_id, session.get('active_settings_revision_id')) \
-        if session.get('active_settings_revision_id') is not None else None
-    previous_snapshot = (previous_revision or {}).get('snapshot')
     snapshot = {
         'schema_version': 1,
         'context': 'image',
@@ -312,9 +311,9 @@ def import_control_settings(
         'parameters': jsonable_encoder(parameters),
         'extras': jsonable_encoder(normalized_extras),
     }
-    image_draft = _apply_control_settings_snapshot(image_draft, snapshot, previous_snapshot)
-    drafts['image'] = image_draft
-    created = db.create_settings_revision(session_id, snapshot, drafts)
+    created = db.create_settings_revision(
+        session_id, snapshot, edit_drafts=lambda drafts, previous: _apply_control_settings_snapshot(drafts, snapshot, previous),
+    )
     return {
         'session': created['session'],
         'imported': sorted(parameters),
@@ -331,8 +330,7 @@ def save_chat_settings_revision(session_id: str):
     if session['context'] != 'image':
         raise commands.CommandError(f'Not yet implemented for {session["context"]} context')
 
-    drafts = dict(session.get('drafts') or {})
-    image_draft = dict(drafts.get('image') or {})
+    image_draft = dict((session.get('drafts') or {}).get('image') or {})
     values = {name: image_draft[name] for name in _CONTROL_IMPORT_FIELDS if name in image_draft}
     try:
         validated = api_control.ReqControl.model_validate(values).model_dump(mode='json', exclude_unset=True)
@@ -352,7 +350,7 @@ def save_chat_settings_revision(session_id: str):
         'parameters': jsonable_encoder(parameters),
         'extras': jsonable_encoder(extras),
     }
-    return db.create_settings_revision(session_id, snapshot, drafts)
+    return db.create_settings_revision(session_id, snapshot)
 
 
 def _validate_control_settings_revision(snapshot: Any) -> dict[str, Any]:
@@ -382,8 +380,8 @@ def _validate_control_settings_revision(snapshot: Any) -> dict[str, Any]:
     return {**snapshot, 'parameters': parameters, 'extras': normalized_extras}
 
 
-def _apply_control_settings_snapshot(draft: dict[str, Any], snapshot: dict[str, Any], previous: Any = None):
-    updated = dict(draft)
+def _apply_control_settings_snapshot(drafts: dict[str, Any], snapshot: dict[str, Any], previous: Any):
+    updated = dict(drafts.get('image') or {})
     previous_parameters = previous.get('parameters', {}) if isinstance(previous, dict) else {}
     if not isinstance(previous_parameters, dict):
         previous_parameters = {}
@@ -399,7 +397,7 @@ def _apply_control_settings_snapshot(draft: dict[str, Any], snapshot: dict[str, 
         updated['control_extras'] = new_extras
     elif old_extras:
         updated.pop('control_extras', None)
-    return updated
+    drafts['image'] = updated
 
 
 def restore_control_settings_revision(session_id: str, revision_id: int):
@@ -414,17 +412,9 @@ def restore_control_settings_revision(session_id: str, revision_id: int):
     if revision is None:
         raise commands.CommandError(f'No Control settings snapshot with ID {revision_id}')
     snapshot = _validate_control_settings_revision(revision['snapshot'])
-    active_revision_id = session.get('active_settings_revision_id')
-    previous_revision = db.get_settings_revision(session_id, active_revision_id) if active_revision_id is not None else None
-    drafts = dict(session.get('drafts') or {})
-    image_draft = dict(drafts.get('image') or {})
-    image_draft = _apply_control_settings_snapshot(
-        image_draft,
-        snapshot,
-        (previous_revision or {}).get('snapshot'),
+    activated = db.activate_settings_revision(
+        session_id, revision_id, edit_drafts=lambda drafts, previous: _apply_control_settings_snapshot(drafts, snapshot, previous),
     )
-    drafts['image'] = image_draft
-    activated = db.activate_settings_revision(session_id, revision_id, drafts)
     if activated is None:
         raise commands.CommandError(f'Could not activate Control settings snapshot {revision_id}')
     return activated
@@ -476,7 +466,7 @@ def restore_session(session_id: str):
             # _log_chat_error(f'restore session={session_id} {error}')
     return ResSessionDetail(
         session=db.get_session(session_id),
-        messages=db.list_messages(session_id),
+        messages=db.list_messages(session_id, recent=True),
         operations=db.list_operations(session_id),
         artifacts=_public_artifacts(session_id),
         restore_errors=restore_errors,
@@ -543,6 +533,8 @@ def _execute_chat_operation(session_id: str, user_message: dict[str, Any], resul
                 response_error = getattr(response, 'error', None)
                 if response_error:
                     errors.append(f'Run {run_index + 1}: {response_error}')
+                if response_error == 'interrupted':
+                    break
             if not responses:
                 if run_count == 1 and first_exception is not None:
                     raise first_exception
@@ -555,10 +547,10 @@ def _execute_chat_operation(session_id: str, user_message: dict[str, Any], resul
             stored_artifacts = _store_image_results(
                 session_id, user_message['id'], images, saved_images, session.get('selected_image_id'),
             )
-            completion_text = f'<span class="chat-processed">Generated {len(images)} image(s)</span>'
             error = '\n'.join(errors)
+            completion_text = f'<span class="chat-processed">Generated {len(images)} image(s)</span>'
             if error:
-                completion_text += f'\nError: {error}'
+                completion_text += f'\n<span class="chat-error">Error: {escape(error)}</span>'
             if info:
                 completion_text += f'\n{info}'
             if stats:
@@ -776,6 +768,10 @@ def _import_staged_file(session_id: str, user_message: dict[str, Any], imported:
                     line_result = _execute_import_endpoint(line_result)
                 except Exception as exc:
                     line_result = {'kind': 'error', 'text': f'Endpoint command failed: {exc}', 'data': {}}
+            elif line_result.get('kind') == 'session':
+                line_result = {'kind': 'error', 'text': 'Session operations require interactive chat', 'data': {}}
+            elif line_result.get('kind') == 'import-control':
+                line_result = {'kind': 'error', 'text': 'Control settings import requires interactive chat', 'data': {}}
             line_text = str(line_result.get('text') or '')
             if line_result.get('kind') == 'error':
                 failed = True
@@ -915,7 +911,7 @@ def _finish_submission(
 
 async def upload_chat_file(session_id: str, upload: UploadFile, api_instance=None):
     try:
-        session = db.get_session(session_id)
+        session = await asyncio.to_thread(db.get_session, session_id)
     except Exception as exc:
         _log_chat_error('file upload session lookup', exc)
         raise
@@ -932,6 +928,26 @@ async def upload_chat_file(session_id: str, upload: UploadFile, api_instance=Non
         raise HTTPException(status_code=400, detail='File could not be imported') from None
     finally:
         await upload.close()
+    work = _upload_executor.submit(copy_context().run, _finish_uploaded_file, session_id, imported, api_instance)
+    try:
+        return await asyncio.wrap_future(work)
+    except asyncio.CancelledError:
+        if work.cancel():  # The worker never took ownership of the staged file.
+            from pathlib import Path
+            Path(imported['path']).unlink(missing_ok=True)
+        raise
+
+
+def _finish_uploaded_file(session_id: str, imported: dict[str, Any], api_instance):
+    progress.start_chat_operation()
+    try:
+        return _submit_uploaded_file(session_id, imported, api_instance)
+    finally:
+        progress.finish_chat_operation()
+
+
+def _submit_uploaded_file(session_id: str, imported: dict[str, Any], api_instance):
+    from pathlib import Path
     try:
         user_message = db.create_message(
             session_id,
@@ -941,6 +957,7 @@ async def upload_chat_file(session_id: str, upload: UploadFile, api_instance=Non
         )
     except Exception as exc:
         _log_chat_error('file upload message creation', exc)
+        Path(imported['path']).unlink(missing_ok=True)
         raise
     try:
         result = _import_staged_file(session_id, user_message, imported, api_instance)
@@ -949,7 +966,6 @@ async def upload_chat_file(session_id: str, upload: UploadFile, api_instance=Non
         result = {'kind': 'error', 'text': 'File could not be imported', 'data': {}}
         staged_path = imported.get('path')
         if imported['kind'] == 'image' and staged_path:
-            from pathlib import Path
             Path(staged_path).unlink(missing_ok=True)
     else:
         if result.get('kind') == 'error':
@@ -981,12 +997,27 @@ def _post_message(session_id: str, req: ReqChatMessage, api_instance=None):
     command_lines = commands.split_commands(content)
     transient = bool(command_lines) and all(commands.is_transient_command(line) for line in command_lines)
     command_word = content.split(maxsplit=1)[0].casefold()
-    is_private_path_command = command_word in {'use', 'file'}
+    # Keep multiline prompts intact and preserve the separators of command batches.
+    transcript_lines = content.splitlines(keepends=True) if len(command_lines) > 1 else [content]
+    original_first_line = transcript_lines[0]
+    for index, line in enumerate(transcript_lines):
+        try:
+            is_file_import = commands.parse_command(line).name == 'import'
+        except commands.CommandError:
+            words = line.lstrip().removeprefix('/').split(maxsplit=1)
+            is_file_import = bool(words) and words[0].lower() in {'use', 'file'}
+            if index == 0 and is_file_import:
+                # Keep whole-message redaction for a malformed leading import.
+                transcript_lines = ['Server file import']
+                break
+        if is_file_import:
+            line_ending = line[len(line.splitlines()[0]):]
+            transcript_lines[index] = f'Server file import{line_ending}'
+    transcript_content = ''.join(transcript_lines)
     try:
-        if not transient and session['title'] == 'New chat' and command_word != 'title' and not is_private_path_command and not db.list_messages(session_id, limit=1):
-            title = content.splitlines()[0][:64]
+        if not transient and session['title'] == 'New chat' and command_word != 'title' and transcript_lines[0] == original_first_line and not db.list_messages(session_id, limit=1):
+            title = transcript_content.splitlines()[0][:64]
             db.update_session(session_id, title=title)
-        transcript_content = 'Server file import' if is_private_path_command else content
         user_message = (
             _transient_message('user', transcript_content)
             if transient else db.create_message(session_id, 'user', transcript_content)

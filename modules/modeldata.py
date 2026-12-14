@@ -33,6 +33,8 @@ def get_model_type(pipe):
         model_type = 'sd' # animatediff is compatible with sd
     elif "Kandinsky5" in name and '2I' in name:
         model_type = 'kandinsky5'
+    elif "Kandinsky5" in name and '2V' in name:
+        model_type = 'kandinsky5video'
     elif "Kandinsky3" in name:
         model_type = 'kandinsky3'
     elif "Kandinsky" in name:
@@ -59,6 +61,8 @@ def get_model_type(pipe):
         model_type = 'f1'
     elif "ZImage" in name or "Z-Image" in name:
         model_type = 'zimage'
+    elif "Ideogram46" in name:
+        model_type = 'ideogram46'
     elif "Ideogram4" in name:
         model_type = 'ideogram4'
     elif "Krea2" in name:
@@ -111,7 +115,7 @@ def get_model_type(pipe):
         model_type = 'qwen21'
     elif 'Qwen' in name:
         model_type = 'qwen'
-    elif 'MOSSImage' in name or 'MossImage' in name:
+    elif 'MOSSImage' in name or 'MossImage' in name or name == 'MossRefPipeline':
         model_type = 'mossimage'
     elif 'MingImage' in name:
         model_type = 'mingimage'
@@ -119,8 +123,6 @@ def get_model_type(pipe):
         model_type = 'ernieimage'
     elif 'NucleusMoEImage' in name or 'Nucleus-Image' in name:
         model_type = 'nucleusimage'
-    elif 'NextStep' in name:
-        model_type = 'nextstep'
     elif 'XOmni' in name or 'X-Omni' in name:
         model_type = 'x-omni'
     elif 'PRXPixel' in name:
@@ -158,8 +160,6 @@ def get_model_type(pipe):
     elif 'ObjectClear' in name:
         model_type = 'sdxl'
     # video models
-    elif "Kandinsky5" in name and '2V' in name:
-        model_type = 'kandinsky5video'
     elif "CogVideo" in name:
         model_type = 'cogvideo'
     elif 'HunyuanVideo15' in name:
@@ -172,6 +172,8 @@ def get_model_type(pipe):
         model_type = 'mochivideo'
     elif "Allegro" in name:
         model_type = 'allegrovideo'
+    elif 'PImageOSS' in name or 'PH3Image' in name:
+        model_type = 'ph3image'
     elif 'MiniMaxH3Image' in name:
         model_type = 'minimaxh3image'
     elif 'MiniMaxH3' in name:

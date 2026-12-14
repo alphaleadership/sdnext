@@ -2,7 +2,9 @@ import ssl
 import time
 import logging
 import asyncio
+import re
 from asyncio.exceptions import CancelledError
+from urllib.parse import urlparse
 import anyio
 import starlette
 import uvicorn
@@ -71,6 +73,19 @@ def setup_logging(debug: bool = False):
             asyncio_logger.addHandler(handler)
 
 
+def is_cross_origin(req: Request, origins: list[str], cors_regex: str | None) -> bool:
+    if req.method in ('GET', 'HEAD', 'OPTIONS'):
+        return False
+    origin = req.headers.get('origin')
+    if origin and ('*' in origins or origin in origins or (cors_regex and re.fullmatch(cors_regex, origin))):
+        return False
+    cross = req.headers.get('sec-fetch-site', '').lower() == 'cross-site'
+    host = req.headers.get('host')
+    if origin:
+        cross = cross or not host or urlparse(origin).netloc.casefold() != host.casefold()
+    return cross
+
+
 def setup_middleware(app: FastAPI, cmd_opts):
     ssl._create_default_https_context = ssl._create_unverified_context # pylint: disable=protected-access
     from fastapi.middleware.cors import CORSMiddleware
@@ -78,8 +93,8 @@ def setup_middleware(app: FastAPI, cmd_opts):
     app.user_middleware = [x for x in app.user_middleware if x.cls.__name__ != 'CORSMiddleware']
     app.middleware_stack = None # reset current middleware to allow modifying user provided list
     app.add_middleware(GZipMiddleware, minimum_size=2048)
-    if cmd_opts.profile:
-        app.add_middleware(LoopInstrumentorMiddleware)
+    # if cmd_opts.profile:
+    #     app.add_middleware(LoopInstrumentorMiddleware)
     origins = [x.strip() for x in (cmd_opts.cors_origins or '').split(',') if x.strip()] # starlette compares origins verbatim
     if origins and cmd_opts.cors_regex:
         app.add_middleware(CORSMiddleware, allow_origins=origins, allow_origin_regex=cmd_opts.cors_regex, allow_methods=['*'], allow_credentials=True, allow_headers=['*'])
@@ -91,6 +106,8 @@ def setup_middleware(app: FastAPI, cmd_opts):
     @app.middleware("http")
     async def api_preprocess(req: Request, call_next):
         try:
+            if is_cross_origin(req, origins, cmd_opts.cors_regex):
+                return JSONResponse(status_code=403, content={'error': 'cross-origin request rejected'})
             ts = time.time()
             res: Response = await call_next(req)
             duration = str(round(time.time() - ts, 4))
@@ -121,6 +138,7 @@ def setup_middleware(app: FastAPI, cmd_opts):
             return res
         except CancelledError:
             log.warning('WebSocket closed')
+            raise
         except BaseException as e:
             return handle_exception(req, e)
 
@@ -142,7 +160,7 @@ def setup_middleware(app: FastAPI, cmd_opts):
         endpoint = req.scope.get("path", "err")
         client = req.scope.get("client", ("0:0.0.0", 0))[0]
         if validate_log(client, endpoint, getattr(req.scope.get("route"), "path", None)):
-            log.error(f"API error: {req.method}: {endpoint} {err}") # query strings can carry credentials
+            log.error(f"API error: {req.method}: {endpoint} {err}", extra={'markup': False}) # query strings can carry credentials
 
         if not isinstance(e, HTTPException) and err['error'] != 'TypeError': # do not print backtrace on known httpexceptions
             errors.display(e, 'HTTP API', [anyio, fastapi, uvicorn, starlette])

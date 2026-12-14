@@ -225,10 +225,6 @@ class ControlNet():
             self.load_config.update(load_config)
         if opts.offline_mode:
             self.load_config["local_files_only"] = True
-            os.environ['HF_HUB_OFFLINE'] = '1'
-        else:
-            os.environ.pop('HF_HUB_OFFLINE', None)
-            os.unsetenv('HF_HUB_OFFLINE')
         if model_id is not None:
             self.load()
 
@@ -313,6 +309,7 @@ class ControlNet():
 
     def load(self, model_id: str | None = None, force: bool = False) -> str:
         with load_lock:
+            jobid = None
             try:
                 t0 = time.time()
                 model_id = model_id or self.model_id
@@ -356,6 +353,8 @@ class ControlNet():
                         kwargs['subfolder'] = subfolders[model_id]
                     if remote_code.get(model_id, None) is not None:
                         kwargs['trust_remote_code'] = remote_code[model_id]
+                    if opts.offline_mode:
+                        kwargs['local_files_only'] = True
                     try:
                         self.model = cls.from_pretrained(model_path, **self.load_config, **kwargs)
                     except Exception as e:
@@ -363,6 +362,8 @@ class ControlNet():
                         if debug:
                             errors.display(e, 'Control')
                 if self.model is None:
+                    state.end(jobid)
+                    jobid = None
                     return ''
                 if not cmd_opts.lowvram: # lowvram will cause unet<->controlnet to ping-pong but saves more memory
                     self.model.offload_never = True
@@ -394,8 +395,11 @@ class ControlNet():
                 self.model_id = model_id
                 log.info(f'Control {what} model loaded: id="{self.model_id}" path="{model_path}" cls={cls.__name__} time={t1-t0:.2f}')
                 state.end(jobid)
+                jobid = None
                 return f'{what} loaded model: {self.model_id}'
             except Exception as e:
+                if jobid is not None:
+                    state.end(jobid)
                 log.error(f'Control {what} model load: id="{model_id}" {e}')
                 errors.display(e, f'Control {what} load')
                 return f'{what} failed to load model: {model_id}'

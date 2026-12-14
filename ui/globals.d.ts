@@ -83,6 +83,7 @@ declare global {
     selected_gallery_files?: (...args: unknown[]) => unknown[]; // ui/ui.ts
     send_to_kanvas?: (gallery: { data?: string }[]) => void; // ui/ui.ts
     submit?: (...args: unknown[]) => unknown[]; // ui/ui.ts
+    submit_caption?: (...args: unknown[]) => unknown[]; // ui/ui.ts
     submit_control?: (...args: unknown[]) => unknown[]; // ui/ui.ts
     submit_scheduler?: (...args: unknown[]) => unknown[]; // ui/ui.ts
     submit_framepack?: (...args: unknown[]) => unknown[]; // ui/ui.ts
@@ -95,6 +96,7 @@ declare global {
     submit_video_schedule_wrapper?: (...args: unknown[]) => void; // ui/ui.ts
     submit_video_wrapper?: (...args: unknown[]) => void; // ui/ui.ts
     currentImageResolutionimg2img?: (...args: unknown[]) => unknown[]; // ui/ui.ts
+    currentImageResolutiontxt2img?: (...args: unknown[]) => unknown[]; // ui/ui.ts
     currentImageResolutioncontrol?: (...args: unknown[]) => unknown[]; // ui/ui.ts
     switch_to_txt2img?: (...args: unknown[]) => unknown[]; // ui/ui.ts
     switch_to_img2img_tab?: (...args: unknown[]) => void; // ui/ui.ts

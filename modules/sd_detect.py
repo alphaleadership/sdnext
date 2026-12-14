@@ -119,6 +119,8 @@ def guess_by_name(fn, current_guess):
         new_guess = 'Cosmos'
     elif 'f-lite' in fn.lower():
         new_guess = 'FLite'
+    elif 'p-image-oss' in fn.lower() or 'pimageoss' in fn.lower() or 'ph3image' in fn.lower():
+        new_guess = 'PH3Image'
     elif 'minimax-h3-image' in fn.lower():
         new_guess = 'MiniMaxH3Image'
     elif 'minimax' in fn.lower():
@@ -135,8 +137,6 @@ def guess_by_name(fn, current_guess):
         new_guess = 'Qwen21'
     elif 'qwen' in fn.lower() or 'firered' in fn.lower() or 'unipic3' in fn.lower():
         new_guess = 'Qwen'
-    elif 'nextstep' in fn.lower():
-        new_guess = 'NextStep'
     elif 'kandinsky-2-1' in fn.lower():
         new_guess = 'Kandinsky21'
     elif 'kandinsky-2-2' in fn.lower():
@@ -173,6 +173,8 @@ def guess_by_name(fn, current_guess):
         new_guess = 'ZImage'
     elif 'krea-2' in fn.lower() or 'krea2' in fn.lower():
         new_guess = 'Krea2'
+    elif 'ideogram-4.6' in fn.lower() or 'ideogram46' in fn.lower() or 'ideogram_4_6' in fn.lower():
+        new_guess = 'Ideogram46'
     elif 'ideogram' in fn.lower():
         new_guess = 'Ideogram4'
     elif 'longcat-image' in fn.lower():
@@ -207,7 +209,7 @@ def get_model_index(name: str):
     fn = None
     try:
         from huggingface_hub import hf_hub_download
-        fn = hf_hub_download(repo_id, filename='model_index.json', cache_dir=shared.opts.diffusers_dir)
+        fn = hf_hub_download(repo_id, filename='model_index.json', cache_dir=shared.opts.diffusers_dir, local_files_only=shared.opts.offline_mode)
         log.debug(f'Autodetect model: repo="{repo_id}" index="{fn}"')
         return fn
     except Exception:

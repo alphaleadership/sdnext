@@ -7,6 +7,7 @@ import json
 import time
 import random
 from modules import files_cache, shared, infotext, sd_models, sd_vae
+from modules.concurrency import get_executor
 from modules.logger import log
 
 if TYPE_CHECKING:
@@ -42,6 +43,15 @@ def merge_prompts(style_prompt: str, prompt: str) -> str:
         else:
             res = ", ".join(parts)
     return res
+
+
+def _append_style_to_template(template: str, style_prompt: str) -> str:
+    style_prompt = style_prompt.strip()
+    if not style_prompt:
+        return template
+    template = template.rstrip()
+    separator = " " if template.endswith(",") else ", "
+    return separator.join(filter(None, (template, style_prompt)))
 
 
 def apply_styles_to_prompt(prompt, styles):
@@ -157,7 +167,7 @@ def apply_file_wildcards(prompt, replaced = None, not_found = None, recursion=0,
         return check_wildcard_files(prompt, wildcard, files, file_only=False)
 
     def get_wildcards(prompt):
-        matches = re.findall(r'__(.*?)__', prompt, re.DOTALL)
+        matches = re.findall(r'__(.*?)__', prompt)
         matches = [m for m in matches if m not in not_found]
         # matches = [m for m in matches if m not in replaced]
         return matches
@@ -280,9 +290,24 @@ def apply_styles_to_extra(p, style: Style):
             k = name_map[k]
         if k in name_exclude: # exclude some fields
             continue
+        is_bool_text = v in ('true', 'false')
         if hasattr(p, k):
             orig = getattr(p, k)
-            if (type(orig) != type(v)) and (orig is not None):
+            is_bool = isinstance(orig, bool)
+            if is_bool_text and not is_bool:
+                # Processing subclasses inherit parameter annotations from their base constructors.
+                for cls in type(p).__mro__:
+                    annotations = getattr(cls, '__annotations__', {})
+                    init_annotations = getattr(vars(cls).get('__init__'), '__annotations__', {})
+                    if k in annotations or k in init_annotations:
+                        annotation = annotations.get(k, init_annotations.get(k))
+                        if isinstance(annotation, str):
+                            annotation = annotation.replace(' ', '').strip("'\"")
+                        is_bool = annotation in (bool, bool | None, 'bool', 'bool|None', 'None|bool', 'Optional[bool]', 'typing.Optional[bool]')
+                        break
+            if is_bool_text and is_bool:
+                v = v == 'true'
+            elif (type(orig) != type(v)) and (orig is not None):
                 if not (type(orig) == int and type(v) == float): # dont convert float to int
                     v = type(orig)(v)
             setattr(p, k, v)
@@ -290,6 +315,8 @@ def apply_styles_to_extra(p, style: Style):
                 log.trace(f'Apply style param: {k}={v}')
             params.append(f'{k}={v}')
         elif shared.opts.data_labels.get(k, None) is not None:
+            if is_bool_text and isinstance(shared.opts.get_default(k), bool):
+                v = v == 'true'
             if debug_enabled:
                 log.trace(f'Apply style setting: {k}={v}')
             shared.opts.data[k] = v
@@ -377,7 +404,7 @@ class StyleDatabase:
             import concurrent.futures
             future_items = {}
             style_files = list(files_cache.list_files(folder, ext_filter=['.json'], recursive=files_cache.not_hidden))
-            with concurrent.futures.ThreadPoolExecutor(max_workers=shared.max_workers) as executor:
+            with get_executor(max_workers=shared.max_workers) as executor:
                 for fn in style_files:
                     future_items[executor.submit(self.load_style, fn, None)] = fn
                 if self.built_in:
@@ -444,7 +471,7 @@ class StyleDatabase:
             prompt = apply_wildcards_to_prompt(prompt, [self.find_style(x).wildcards for x in styles], seeds[i], p=p)
             parsed_positive.append(prompt)
             style_prompts = ' '.join([self.find_style(x).prompt for x in styles])
-            p.all_templates[i] += (' ' + style_prompts).strip()
+            p.all_templates[i] = _append_style_to_template(p.all_templates[i], style_prompts)
         for i in range(len(negatives)):
             if seeds[i]> 0:
                 random.seed(seeds[i])
@@ -454,7 +481,7 @@ class StyleDatabase:
             prompt = apply_wildcards_to_prompt(prompt, [self.find_style(x).wildcards for x in styles], seeds[i], p=p)
             parsed_negative.append(prompt)
             style_negative = ' '.join([self.find_style(x).negative_prompt for x in styles])
-            p.all_negative_templates[i] += (' ' + style_negative).strip()
+            p.all_negative_templates[i] = _append_style_to_template(p.all_negative_templates[i], style_negative)
 
         random.setstate(random_state)
         shared.state.end(jobid)

@@ -35,6 +35,15 @@ def get_timestep() -> torch.Tensor:
     return torch.tensor([[t_val]], device=devices.device, dtype=devices.dtype)
 
 
+def unload():
+    global decoder, decoder_cls, warned  # pylint: disable=global-statement
+    if decoder is not None:
+        decoder = None
+        decoder_cls = None
+        warned = None
+        devices.torch_gc(force=True, reason='micro:unload')
+
+
 def decode(latents: torch.Tensor) -> torch.Tensor:
     global decoder, decoder_cls, warned  # pylint: disable=global-statement
 
@@ -65,7 +74,7 @@ def decode(latents: torch.Tensor) -> torch.Tensor:
             model_path = os.path.join(model_folder, model_file)
         else:
             try:
-                model_path = hf.hf_hub_download(repo_id=repo_id, filename=model_file, local_dir=model_folder)
+                model_path = hf.hf_hub_download(repo_id=repo_id, filename=model_file, local_dir=model_folder, local_files_only=shared.opts.offline_mode)
             except Exception as e:
                 warn_once(e)
                 return latents
@@ -79,7 +88,7 @@ def decode(latents: torch.Tensor) -> torch.Tensor:
         num_up = sum(1 for k in state_dict if k.startswith("up_blocks.") and k.endswith(".conv.weight"))
         chk_scale = (2 ** num_up) if num_up > 0 else 1
         decoder = MicroDecoder(in_channels=in_ch, hidden_dim=hidden_dim, scale_factor=chk_scale).to(device=devices.device, dtype=devices.dtype)
-        log.info(f'\nDecode: type=Micro file="{model_path}" target={vae_cls} channels={in_ch} dim={hidden_dim} scale={chk_scale} latents={list(latents.shape)}')
+        log.info(f'Decode: type=Micro file="{model_path}" target={vae_cls} channels={in_ch} dim={hidden_dim} scale={chk_scale} latents={list(latents.shape)}')
         decoder.load_state_dict(state_dict)
         decoder.to(device=devices.device, dtype=devices.dtype)
         decoder.eval()

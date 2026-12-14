@@ -58,6 +58,7 @@ def load_model(repo: str):
             torch_dtype=devices.dtype,
             use_safetensors=True,
             cache_dir=shared.opts.hfcache_dir,
+            local_files_only=shared.opts.offline_mode,
         )
 
         moondream3_model.eval()  # required: trust_remote_code model
@@ -70,7 +71,7 @@ def load_model(repo: str):
         if hasattr(moondream3_model, 'model') and hasattr(moondream3_model.model, 'use_flex_decoding'):
             moondream3_model.model.use_flex_decoding = False
 
-        register_aux('moondream3', moondream3_model)
+        register_aux('moondream3', moondream3_model, unload_callback=unload)
         loaded = repo
         devices.torch_gc()
 

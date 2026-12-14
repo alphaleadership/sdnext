@@ -37,13 +37,14 @@ except Exception:
 
 
 def init_args():
-    global parser, args # pylint: disable=global-statement
+    global parser # pylint: disable=global-statement
     import modules.cmd_args
     modules.cmd_args.parse_args()
     parser = modules.cmd_args.parser
     installer.add_args(parser)
-    args, _ = parser.parse_known_args()
+    _args, _ = parser.parse_known_args()
     rec('args')
+    return _args
 
 
 def init_paths():
@@ -169,7 +170,7 @@ def clean_server():
     modules_to_remove = ['webui', 'modules', 'scripts', 'gradio',
                          'onnx', 'torch', 'pytorch', 'lightning', 'tensor', 'diffusers', 'transformers', 'tokenize', 'safetensors', 'gguf', 'accelerate', 'peft', 'triton', 'huggingface',
                          'PIL', 'cv2', 'timm', 'numpy', 'scipy', 'sympy', 'sklearn', 'skimage', 'sqlalchemy', 'flash_attn', 'bitsandbytes', 'xformers', 'matplotlib', 'optimum', 'pandas', 'pi', 'git', 're', 'altair',
-                         'framepack', 'nudenet', 'agent_scheduler', 'basicsr', 'war',
+                         'framepack', 'nudenet', 'agent_scheduler', 'war',
                          'fastapi', 'urllib', 'uvicorn', 'web', 'http', 'google', 'starlette', 'socket']
     removed_removed = []
     for module_loaded in modules_loaded:
@@ -182,16 +183,12 @@ def clean_server():
                     pass
     collected = gc.collect() # python gc
     modules_cleaned = sorted(sys.modules.keys())
-    # modules_keys = [m.split('.')[0] for m in modules_cleaned if not m.startswith('_')]
-    # modules_sorted = {}
-    # for module_key in modules_keys:
-    #     modules_sorted[module_key] = len([m for m in modules_cleaned if m.startswith(module_key)])
-    # log.trace(f'Server modules: {modules_sorted}')
     t1 = time.time()
     log.trace(f'Server modules: total={len(modules_loaded)} unloaded={len(removed_removed)} remaining={len(modules_cleaned)} gc={collected} time={t1-t0:.2f}')
 
 
 def start_server(immediate=True, server=None):
+    profiler = None
     if args.profile:
         import cProfile
         profiler = cProfile.Profile()
@@ -215,15 +212,12 @@ def start_server(immediate=True, server=None):
     if args.test:
         from pipelines.generic_test import test_pipelines
         test_pipelines()
-        # log.info("Console test: \033[31m ANSI color red \033[0m")
-        # log.info("Console test: \033[34m ANSI color blue \033[0m")
-        # log.info("Console test: \033[33m ANSI color yellow \033[0m")
         log.info("Test only: exiting...")
         server.wants_restart = False
         uvicorn = server.webui(restart=not immediate, _exit=True)
     else:
         uvicorn = server.webui(restart=not immediate, profiler=profiler if args.profile else None)
-    if args.profile:
+    if args.profile and profiler is not None:
         profiler.disable()
         installer.print_profile(profiler, 'WebUI')
         profiler.clear()
@@ -234,7 +228,7 @@ def start_server(immediate=True, server=None):
 
 def main():
     global args # pylint: disable=global-statement
-    init_args() # setup argparser and default folders
+    args = init_args() # setup argparser and default folders
     installer.args = args
     installer.setup_logging(debug=args.debug, trace=args.trace, filename=args.log)
     log.info('Starting: [bold cyan]SD.Next[/]')
@@ -244,6 +238,7 @@ def main():
     except Exception:
         pass
     installer.read_options()
+    installer.set_offline_mode() # before dependency checks, extension preloads, and model-library imports; even with --skip-env
     if args.skip_all:
         args.quick = True
     installer.check_python()
@@ -323,6 +318,8 @@ def main():
     t_server = time.time()
     t_monitor = time.time()
 
+    status_rate = float(args.status) if args.status >= 0 else installer.opts.get('server_status', 120)
+    monitor_rate = float(args.monitor) if args.monitor >= 0 else installer.opts.get('server_monitor', 0)
     while True:
         try:
             alive = uv.thread.is_alive()
@@ -331,8 +328,6 @@ def main():
             alive = False
             requests = 0
         t_current = time.time()
-        status_rate = float(args.status) if args.status >= 0 else installer.opts.get('server_status', 120)
-        monitor_rate = float(args.monitor) if args.monitor >= 0 else installer.opts.get('server_monitor', 0)
         if float(status_rate) > 0 and (t_current - t_server) > float(status_rate):
             s = instance.state.status()
             if (s.timestamp is None) or (s.step == 0): # dont spam during active job
@@ -341,10 +336,6 @@ def main():
         if float(monitor_rate) > 0 and t_current - t_monitor > float(monitor_rate):
             log.trace(f'Monitor: {get_memory_stats(detailed=True)}')
             t_monitor = t_current
-            # from modules.api.validate import get_api_stats
-            # get_api_stats()
-            # from modules import memstats
-            # memstats.get_objects()
         if not alive:
             if uv is not None and uv.wants_restart:
                 clean_server()

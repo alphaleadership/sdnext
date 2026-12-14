@@ -157,7 +157,7 @@ def get_extra_network_detail(page: str, name: str):
                 'description': item.get('description', None),
                 'info': item.get('info', None) if isinstance(item.get('info'), dict) else None,
             }
-    return {}
+    raise HTTPException(status_code=404, detail=f"Extra network '{name}' not found on page '{page}'")
 
 def get_extra_network_details(page: str | None = None, name: str | None = None, filename: str | None = None, title: str | None = None, fullname: str | None = None, hash: str | None = None, offset: int = 0, limit: int = 50): # pylint: disable=redefined-builtin
     """Batch-fetch full detail for extra network items with optional filtering and pagination."""
@@ -208,15 +208,14 @@ def get_extra_network_details(page: str | None = None, name: str | None = None, 
 
 def get_schedulers():
     """List all available schedulers with their class names and options."""
-    from modules.sd_samplers import list_samplers
-    all_schedulers = list_samplers()
+    from modules import sd_samplers_diffusers
     return [
         {
             'name': scheduler.name,
-            'cls': scheduler.constructor.__name__ if scheduler.constructor is not None else None,
+            'cls': scheduler.constructor.__name__,
             'options': scheduler.options,
         }
-        for scheduler in all_schedulers
+        for scheduler in sd_samplers_diffusers.samplers_data_diffusers if scheduler.constructor is not None
     ]
 
 def post_unload_checkpoint():
@@ -465,19 +464,28 @@ def post_latent_history(req: models.ReqLatentHistory):
     return shared.history.index
 
 def post_watermark(req: models.ReqWatermark):
-    """Apply a watermark to an image."""
+    """Apply a watermark to an image or visible image watermark to a video."""
     from modules.image import watermark
     return watermark.post_watermark(
         image=req.image,
+        video=req.video,
+        video_format=req.video_format,
         wm_text=req.wm_text,
         wm_image=req.wm_image,
         position=req.position,
-        fmt=req.fmt,
+        fmt=req.image_format,
+        mask=req.mask,
+        scale=req.scale,
+        opacity=req.opacity,
+        pad=req.pad,
+        verify=req.verify,
         quiet=True,
     )
 
 def get_watermark(req: models.ReqWatermark):
     """Retrieve the watermark from an image."""
+    if req.image is None or req.video is not None:
+        raise HTTPException(status_code=400, detail="An image is required")
     from modules.image import watermark
     return watermark.get_watermark(
         image=req.image,

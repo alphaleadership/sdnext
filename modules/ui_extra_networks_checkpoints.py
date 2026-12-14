@@ -4,6 +4,7 @@ import json
 import concurrent.futures
 from datetime import datetime
 from modules import shared, ui_extra_networks, sd_models, modelstats, paths, devices
+from modules.concurrency import get_executor
 from modules.logger import log
 from modules.json_helpers import readfile
 
@@ -30,6 +31,7 @@ version_map = {
     "Krea2": "Krea 2",
     "AnimaTextTo": "Anima",
     "Ideogram4": "Ideogram 4",
+    "Ideogram46": "Ideogram 4.6",
     "MOSSImage": "MOSS-Image",
     "Flux2": "Flux 2",
     "Flux2Klein": "Flux 2 Klein",
@@ -37,6 +39,7 @@ version_map = {
     "Flux3": "Flux 3 Klein",
     "Flux3Distilled": "Flux 3 Klein",
     "Flux-3": "Flux 3 Klein",
+    "PH3Image": "Pruna H3 Image",
     "MiniMaxH3Image": "MiniMax H3 Image",
     "MiniMaxH3": "MiniMax H3",
     "MiniMax_H3": "MiniMax H3",
@@ -60,8 +63,8 @@ class ExtraNetworksPageCheckpoints(ui_extra_networks.ExtraNetworksPage):
             url = url.split('+')[0] if '+' in url else url
             return any(model.endswith(url) for model in existing)
 
-        if not shared.opts.sd_checkpoint_autodownload or not shared.opts.extra_network_reference_enable:
-            log.debug(f'Networks: type="reference" autodownload={shared.opts.sd_checkpoint_autodownload} enable={shared.opts.extra_network_reference_enable}')
+        if not shared.opts.sd_checkpoint_autodownload or not shared.opts.extra_network_reference_enable or shared.opts.offline_mode:
+            log.warning(f'Networks: type="reference" autodownload={shared.opts.sd_checkpoint_autodownload} enable={shared.opts.extra_network_reference_enable} online={not shared.opts.offline_mode}')
             return []
         count = { 'total': 0, 'ready': 0, 'hidden': 0, 'experimental': 0, 'base': 0, 'quantized': 0, 'distilled': 0, 'community': 0, 'cloud': 0, 'nunchaku': 0 }
 
@@ -96,7 +99,7 @@ class ExtraNetworksPageCheckpoints(ui_extra_networks.ExtraNetworksPage):
             name = os.path.normpath(os.path.join(paths.reference_path, k)).replace('\\', '/')
             size = int(float(v.get('size', 0)) * 1024 * 1024 * 1024)
             mtime = v.get('date', None)
-            _size, _mtime = modelstats.stat(preview_file)
+            _size, _mtime = modelstats.stat_cached(preview_file)
             if mtime is None:
                 mtime = _mtime
             else:
@@ -193,7 +196,7 @@ class ExtraNetworksPageCheckpoints(ui_extra_networks.ExtraNetworksPage):
         record = None
         try:
             checkpoint: sd_models.CheckpointInfo = sd_models.checkpoints_list.get(name)
-            size, mtime = modelstats.stat(checkpoint.filename)
+            size, mtime = modelstats.stat_cached(checkpoint.filename)
             record = {
                 "type": 'Model',
                 "name": checkpoint.name,
@@ -217,7 +220,7 @@ class ExtraNetworksPageCheckpoints(ui_extra_networks.ExtraNetworksPage):
 
     def list_items(self):
         items = []
-        with concurrent.futures.ThreadPoolExecutor(max_workers=shared.max_workers) as executor:
+        with get_executor(max_workers=shared.max_workers) as executor:
             future_items = {executor.submit(self.create_item, cp): cp for cp in list(sd_models.checkpoints_list.copy())}
             for future in concurrent.futures.as_completed(future_items):
                 item = future.result()

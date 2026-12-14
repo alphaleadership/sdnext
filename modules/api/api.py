@@ -180,9 +180,8 @@ class Api:
         framepack_api.register_api(self)
 
         # chat api
-        if shared.opts.chat_enabled:
-            import modules.chat.api as chat_api
-            chat_api.register_api(self, diag=shared.cmd_opts.test)
+        import modules.chat.api as chat_api
+        chat_api.register_api(self, diag=shared.cmd_opts.test)
 
         # hide trailing-slash duplicates from OpenAPI schema
         from fastapi.routing import APIRoute
@@ -193,7 +192,7 @@ class Api:
 
         # upload api
         from modules.api import upload
-        upload.register_api()
+        upload.register_api(self)
 
         # rate limiter
         from modules.api.validate import init_limiter

@@ -28,9 +28,9 @@ class Torch(dict):
 
 
 # target commit hashes for specific packages
-diffusers_target = '8069682140c675652a886736121f4e3b86f4187c' # diffusers commit hash == 0.42.0.dev == 10-27-2026
-transformers_target = 'c0d024fbc873ab0325e1b40fc1bd69069609de65' # transformers commit hash == 5.21.0.dev == 10-27-2026
-sdnq_target = '8bf23dffa1da84cbf1989bdec4a4fc2adc3e2e5f' # sdnq commit hash == 0.2.9.dev == 10-27-2026
+diffusers_target = '7db8167bea15e9ee2db2dc23d0436ddfa6f719a8' # diffusers commit hash == 0.43.0.dev == 12-10-2026
+transformers_target = 'c748111b3bb4d97df452f0fe60e63c480beb6fe6' # transformers commit hash == 5.23.0.dev == 11-18-2026
+sdnq_target = '8853de08850676b75018806ddfb2c3401c9207c6' # sdnq commit hash == 0.3.0.dev == 11-28-2026
 
 git_commit = "unknown"
 diffusers_commit = "unknown"
@@ -58,6 +58,7 @@ first_call = True
 quick_allowed = True
 errors = []
 opts = {}
+hf_offline_environment = {key: os.environ.get(key) for key in ('HF_HUB_OFFLINE', 'TRANSFORMERS_OFFLINE')}
 args = Dot({
     'debug': False,
     'reset': False,
@@ -240,7 +241,7 @@ def installed(package, friendly: str | None = None, quiet = False): # pylint: di
         ts('installed', t_start)
         return ok
     except Exception as e:
-        log.error(f'Install: package="{pkgs}" {e}')
+        log.error(f'Install: package="{package}" {e}')
         ts('installed', t_start)
         return False
 
@@ -396,7 +397,7 @@ def pip_progress(cmdline: str, label: str) -> tuple[subprocess.CompletedProcess,
     return result, result.stdout
 
 
-def pip(arg: str, ignore: bool = False, quiet: bool = True, *, uv = True, constraints = True) -> tuple[subprocess.CompletedProcess | None, str]:
+def pip(arg: str, ignore: bool = False, quiet: bool = True, *, uv = True, constraints = True, fallback = True) -> tuple[subprocess.CompletedProcess | None, str]:
     t_start = time.time()
     originalArg = arg
     arg = arg.replace('>=', '==').strip()
@@ -430,33 +431,37 @@ def pip(arg: str, ignore: bool = False, quiet: bool = True, *, uv = True, constr
         result, output = run(sys.executable, "-m", pipCmd, *all_args)
 
     if uv and result.returncode != 0:
-        log.warning(f'Install: cmd="{pipCmd}" args="{" ".join(all_args)}" cannot use uv, fallback to pip')
-        debug(f'Install: uv pip error: {output}')
-        cleanup_broken_packages()
-        return pip(originalArg, ignore, quiet, uv=False)
+        if fallback:
+            log.warning(f'Install: cmd="{pipCmd}" args="{" ".join(all_args)}" uv failed, attempting pip')
+            debug(f'Install: uv pip error: {output}')
+            cleanup_broken_packages()
+            return pip(originalArg, ignore, quiet, uv=False)
+        else:
+            log.error(f'Install: {pipCmd}: args="{" ".join(all_args)}" code={result.returncode}')
     if os.environ.get('SD_INSTALL_DEBUG', None) is not None:
         log.debug(f'PIP cmd="{pipCmd}": {output}')
     if result.returncode != 0 and not ignore:
         errors.append(f'pip: {package}')
-        log.error(f'Install: {pipCmd}: {arg}')
-        log.debug(f'Install: pip code={result.returncode} stdout={result.stdout} stderr={result.stderr} output={output}')
+        # log.error(f'Install: {pipCmd}: args="{" ".join(all_args)}" code={result.returncode}')
+        log.debug(f'Install: pip stdout={result.stdout} stderr={result.stderr} output={output}')
     ts('pip', t_start)
     return result, output
 
 
 # install package using pip if not already installed
-def install(package, friendly: str | None = None, ignore: bool = False, reinstall: bool = False, no_deps: bool = False, quiet: bool = False, force: bool = False, no_build_isolation: bool = False):
+def install(package, friendly: str | None = None, ignore: bool = False, reinstall: bool = False, no_deps: bool = False, quiet: bool = False, force: bool = False, no_build_isolation: bool = False, fallback: bool = True, uv: bool = True):
     t_start = time.time()
     res = ''
     force = force or args.reinstall
+    use_uv = uv and args.uv and package != "uv"
     if args.reinstall or args.upgrade:
         global quick_allowed # pylint: disable=global-statement
         quick_allowed = False
     if args.reinstall or reinstall or not installed(package, friendly, quiet=quiet):
         deps = '' if not no_deps else '--no-deps '
         isolation = '' if not no_build_isolation else '--no-build-isolation '
-        cmd = f"install{' --upgrade' if not args.uv else ''}{' --force-reinstall' if force else ''} {deps}{isolation}{package}"
-        res = pip(cmd, ignore=ignore, uv=package != "uv")
+        cmd = f"install{' --upgrade' if not use_uv else ''}{' --force-reinstall' if force else ''} {deps}{isolation}{package}"
+        res = pip(cmd, ignore=ignore, uv=use_uv, fallback=fallback)
     ts('install', t_start)
     return res
 
@@ -552,6 +557,13 @@ def restart(argv: list | None = None):
     argv = argv if isinstance(argv, list) else sys.argv
     log.critical('Restarting process...')
     executable = 'python' if sys.platform == 'win32' else sys.executable # posix python locates its venv from argv[0]; windows execv does not quote a path with spaces
+    # Do not inherit flags set by our startup policy when the next process rereads config.
+    # Preserve offline flags supplied by the user before launch.
+    for key, value in hf_offline_environment.items():
+        if value is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = value
     os.execv(sys.executable, [executable] + argv)
 
 
@@ -621,7 +633,7 @@ def get_platform():
             'release': f'"{release}"',
             'locale': locale.getlocale(),
             'docker': os.environ.get('SD_DOCKER', None) is not None,
-            'wsl': os.environ.get('WSL_DISTRO_NAME', False),
+            'wsl': os.environ.get('WSL_DISTRO_NAME', None),
             # 'host': platform.node(),
             # 'version': platform.version(),
         }
@@ -678,16 +690,17 @@ def check_git():
             sys.exit(1)
     else:
         git_version = git('--version', folder=None, ignore=False)
-        git_version = git_version.split()[-1].strip()
-        match = re.match(r'^(\d+)\.(\d+)', git_version)
+        match = re.match(r'^\D*(\d+(?:\.\d+)+)', git_version.strip())
         if match is None:
             log.error(f'Git: unable to parse version="{git_version}" minimum required=2.25')
             if not args.ignore:
                 sys.exit(1)
-        elif tuple(map(int, match.groups())) < (2, 25):
-            log.error(f'Git: version={git_version} minimum required=2.25')
-            if not args.ignore:
-                sys.exit(1)
+        else:
+            git_version = match.group(1)
+            if tuple(map(int, git_version.split('.'))) < (2, 25):
+                log.error(f'Git: version={git_version} minimum required=2.25')
+                if not args.ignore:
+                    sys.exit(1)
         # log.debug(f'Git: version={git_version}')
     ts('git', t_start)
     return git_version
@@ -702,7 +715,7 @@ def check_python(supported_minors=None, experimental_minors=None, reason=None):
         supported_minors = ()
     if supported_minors is None or len(supported_minors) == 0:
         supported_minors = (10, 11, 12, 13)
-        experimental_minors = (14,)
+        experimental_minors = (14, 15)
     t_start = time.time()
     ver = platform.python_version()
     log.info(f'Environment: python={ver} platform={platform.system()} bin="{sys.executable}" venv="{sys.prefix}"')
@@ -822,14 +835,17 @@ def check_onnx():
     t_start = time.time()
     if args.skip_all or args.skip_requirements:
         return
+    if int(sys.version_info.minor) >= 15:
+        log.error('ONNX: onnxruntime does not support python==3.15')
+        return
     if not installed('onnx', quiet=True):
         install('onnx', 'onnx', ignore=True)
     if not installed('onnxruntime', quiet=True) and not (installed('onnxruntime-gpu', quiet=True) or installed('onnxruntime-openvino', quiet=True) or installed('onnxruntime-training', quiet=True)): # allow either
         install(os.environ.get('ONNXRUNTIME_COMMAND', 'onnxruntime'), ignore=True)
     else:
         onnx_version = package_version('onnxruntime') or ''
+        from packaging.version import InvalidVersion, Version
         try:
-            from packaging.version import InvalidVersion, Version
             update_onnxruntime = Version(onnx_version) < Version('1.30.0')
         except InvalidVersion:
             update_onnxruntime = False
@@ -857,6 +873,8 @@ def check_numpy():
     else:
         install('numpy==2.4.6', 'numpy', ignore=True)
         install('scipy', 'scipy', ignore=True) # cannot version-lock scipy as different versions are available for different python versions
+    if installed('numexpr', quiet=True):
+        install('numexpr==2.14.2', ignore=True)
     ts('numpy', t_start)
 
 
@@ -903,12 +921,17 @@ def install_rocm():
                 device = amd_gpus[device_id]
 
     """
-    # disable explicit rocm installation
-    if sys.platform == "win32" and (not args.use_zluda) and (device is not None) and (device.therock is not None) and not installed("rocm"):
-        check_python(supported_minors=(11, 12, 13), reason='ROCm-Windows: python==3.11/3.12/3.13 required')
-        install(f"rocm==10.0.0 rocm-sdk-core rocm-sdk-devel rocm-sdk-libraries rocm-sdk-device-{device.therock} --index-url https://stable.repo.amd.com/rocm/whl-next/")
-        rocm.refresh()
+    TheRock install instructions recommend this be done prior to installing torch.
+    The torch_command below also follows TheRock install instructions.
     """
+    if sys.platform == "win32" and (not args.use_zluda) and (device is not None) and (device.therock is not None) and not installed("rocm") and args.use_nightly:
+        check_python(supported_minors=(11, 12, 13), reason='ROCm-Windows: python==3.11/3.12/3.13 required')
+        install(f"rocm[libraries,device-{device.therock}] --index-url https://nightly.repo.amd.com/rocm/whl-next/")
+        rocm.refresh()
+    elif sys.platform == "win32" and (not args.use_zluda) and (device is not None) and (device.therock is not None) and not installed("rocm"):
+        check_python(supported_minors=(11, 12, 13), reason='ROCm-Windows: python==3.11/3.12/3.13 required')
+        install(f"rocm[libraries,device-{device.therock}]==10.2.0 --index-url https://stable.repo.amd.com/rocm/whl-next/")
+        rocm.refresh()
 
     msg = f'ROCm: version={rocm.version}'
     if device is not None:
@@ -941,10 +964,10 @@ def install_rocm():
             if device is None:
                 log.error('ROCm: no agent found - make sure that graphics driver is installed and up to date')
             elif device.therock is not None and args.use_nightly:
-                torch_command = os.environ.get('TORCH_COMMAND', f'"torch[device-{device.therock}]" "torchvision[{device.therock}]" "torchaudio" -U --index-url https://nightly.repo.amd.com/rocm/whl-next/')
+                torch_command = os.environ.get('TORCH_COMMAND', f"torch[device-{device.therock}] torchvision[device-{device.therock}] --index-url https://nightly.repo.amd.com/rocm/whl-next/")
             elif device.therock is not None:
                 check_python(supported_minors=(11, 12, 13), reason='ROCm-Windows: python==3.11/3.12/3.13 required')
-                torch_command = os.environ.get('TORCH_COMMAND', f'"torch[device-{device.therock}]==2.14.0+rocm10.1.0" "torchvision[{device.therock}]==0.29.0a0+rocm10.1.0" "torchaudio==2.11.0.3+rocm10.1.0" -U --index-url https://stable.repo.amd.com/rocm/whl-next/ --extra-index-url https://stable.repo.amd.com/rocm/pytorch/whl-next/')
+                torch_command = os.environ.get('TORCH_COMMAND', f"torch[device-{device.therock}]==2.15.0+rocm10.2.0 torchvision[device-{device.therock}]==0.29.2+rocm10.2.0 --index-url https://stable.repo.amd.com/rocm/whl-next/")
             else:
                 check_python(supported_minors=(12,), reason='ROCm-Windows: python==3.12 required')
                 # torch 2.8.0a0 is the last version with rocm 6.4 support
@@ -1111,6 +1134,7 @@ def check_torch():
     if args.skip_torch:
         log.info('Torch: skip tests')
         return
+    pr = None
     if args.profile:
         pr = cProfile.Profile()
         pr.enable()
@@ -1174,8 +1198,8 @@ def check_torch():
     try:
         try:
             # import torch pulls torch.distributed immediately which is slow and unnecessary
-            import torch.distributed.tensor._ops as dtensor_ops
-            dtensor_ops.single_dim_strategy._resolve_foreach_elementwise_overload = lambda *a, **kw: None # pylint: disable=protected-access
+            from torch.distributed.tensor._ops import single_dim_strategy
+            single_dim_strategy._resolve_foreach_elementwise_overload = lambda *a, **kw: None # pylint: disable=protected-access
         except Exception:
             pass
         import torch
@@ -1244,11 +1268,13 @@ def check_torch():
                     torch_info.set(type='rocm', hip=torch.version.hip)
                 else:
                     log.warning('Torch backend: cannot detect type')
-                for device in [torch.cuda.device(i) for i in range(torch.cuda.device_count())]:
+                for device in range(torch.cuda.device_count()):
                     props = torch.cuda.get_device_properties(device)
+                    available, _total = torch.cuda.mem_get_info(device)
                     gpu = {
                         'gpu': torch.cuda.get_device_name(device),
                         'vram': round(props.total_memory / 1024 / 1024),
+                        'available': round(available / 1024 / 1024),
                         'arch': get_cuda_arch(torch.cuda.get_device_capability(device)),
                         'cores': props.multi_processor_count,
                     }
@@ -1276,11 +1302,12 @@ def check_torch():
             sys.exit(1)
 
     if is_rocm_available:
+        from modules import rocm
         rocm.postinstall()
     if not args.skip_all:
         install_torch_addons()
     check_cudnn()
-    if args.profile:
+    if args.profile and pr:
         pr.disable()
         print_profile(pr, 'Torch')
     ts('torch', t_start)
@@ -1325,7 +1352,7 @@ def run_extension_installer(folder):
             env['PYTHONPATH'] = os.path.abspath(".")
             if os.environ.get('PYTHONPATH', None) is not None:
                 separator = ';' if sys.platform == 'win32' else ':'
-                env['PYTHONPATH'] += separator + os.environ.get('PYTHONPATH', None)
+                env['PYTHONPATH'] += separator + os.environ.get('PYTHONPATH', '')
             result, txt = run([sys.executable, path_installer], env=env, cwd=folder)
             debug(f'Extension installer: file="{path_installer}" {result.stdout}')
             if result.returncode != 0:
@@ -1364,6 +1391,7 @@ def install_extensions(force=False):
         'sd-extension-promptgen',
         'sd-extension-system-info',
     ]
+    pr = None
     if args.profile:
         pr = cProfile.Profile()
         pr.enable()
@@ -1418,7 +1446,7 @@ def install_extensions(force=False):
     log.info(f'Extensions enabled: {extensions_enabled}')
     if len(extensions_duplicates) > 0:
         log.warning(f'Extensions duplicates: {extensions_duplicates}')
-    if args.profile:
+    if args.profile and pr:
         pr.disable()
         print_profile(pr, 'Extensions')
     # ts('extensions', t_start)
@@ -1428,6 +1456,7 @@ def install_extensions(force=False):
 # initialize and optionally update submodules
 def install_submodules(force=True):
     t_start = time.time()
+    pr = None
     if args.profile:
         pr = cProfile.Profile()
         pr.enable()
@@ -1455,7 +1484,7 @@ def install_submodules(force=True):
         except Exception:
             log.error(f'Submodule update error: {submodule}')
     setup_logging()
-    if args.profile:
+    if args.profile and pr:
         pr.disable()
         print_profile(pr, 'Submodule')
     ts('submodules', t_start)
@@ -1497,64 +1526,80 @@ def install_compel():
 
 
 def install_pydantic():
-    install('pydantic==2.13.4', ignore=True, quiet=True)
-    reload('pydantic', '2.13.4')
+    install('pydantic==2.14.4', ignore=True, quiet=True)
+    reload('pydantic', '2.14.4')
 
 
 def install_opencv():
-    install('opencv-python==4.13.0.92', ignore=True, quiet=True)
-    install('opencv-python-headless==4.13.0.92', ignore=True, quiet=True)
-    install('opencv-contrib-python==4.13.0.92', ignore=True, quiet=True)
-    install('opencv-contrib-python-headless==4.13.0.92', ignore=True, quiet=True)
+    install('opencv-python==4.14.0.94', ignore=True, quiet=True)
+    install('opencv-python-headless==4.14.0.94', ignore=True, quiet=True)
+    install('opencv-contrib-python==4.14.0.94', ignore=True, quiet=True)
+    install('opencv-contrib-python-headless==4.14.0.94', ignore=True, quiet=True)
 
 
 def install_insightface():
-    """
-    if sys.version_info >= (3, 13):
-        install('insightfacex==0.7.4', 'insightfacex', ignore=True, quiet=True)
-        uninstall('albumentations')
-        install('albumentationsx')
-    else:
-        install('git+https://github.com/deepinsight/insightface@29b6cd65aa0e9ae3b6602de3c52e9d8949c8ee86#subdirectory=python-package', 'insightface') # insightface==0.7.3 with patches
-        uninstall('albumentationsx')
-        install('albumentations==1.4.3', ignore=True, quiet=True)
-    """
     install('insightfacex==0.7.4', 'insightfacex', ignore=True, quiet=True)
     uninstall('albumentations', quiet=True)
     install('albumentationsx', quiet=True)
-    install('facexlib', no_deps=True)
+    install('facexlib==0.3.0', no_deps=True)
     install_pydantic()
+
+
+def install_build():
+    t_start = time.time()
+    log.info('Installing build requirements...')
+    install('cmake==4.5.1', ignore=True, quiet=True)
+    install('ninja==1.13.2', ignore=True, quiet=True)
+    install('pathspec==1.1.1', ignore=True, quiet=True)
+    install('Cython==3.3.2', ignore=True, quiet=True)
+    # if python 3.13 or higher install the following build requirements
+    if int(sys.version_info.minor) >= 13:
+        install('scikit-build-core==1.1.2', ignore=True, quiet=True)
+    if int(sys.version_info.minor) >= 15:
+        install('meson-python==0.22.1', ignore=True, quiet=True)
+        install('meson==1.12.1', ignore=True, quiet=True)
+    # install('poetry-core==2.5.0', ignore=True, quiet=True)
+    # install('maturin==1.16.0', ignore=True, quiet=True)
+    ts('build', t_start)
 
 
 def install_optional():
     t_start = time.time()
     log.info('Installing optional requirements...')
-    install('addict')
-    install('yapf')
-    install('--no-build-isolation git+https://github.com/Disty0/BasicSR@23c1fb6f5c559ef5ce7ad657f2fa56e41b121754', 'basicsr', ignore=True, quiet=True)
-    install('beautifulsoup4', ignore=True, quiet=True)
-    install('clean-fid', ignore=True, quiet=True)
+    install('beautifulsoup4==4.15.0', ignore=True, quiet=True)
+    install('clean-fid==0.1.35', ignore=True, quiet=True)
     install('clip_interrogator==0.6.0', ignore=True, quiet=True)
-    install('Cython', ignore=True, quiet=True)
-    install('gguf', ignore=True, quiet=True)
-    install('hf_transfer', ignore=True, quiet=True)
-    install('nvidia-ml-py', ignore=True, quiet=True)
-    install('pillow-heif')
-    install('pillow-jxl-plugin==1.3.8', ignore=True, quiet=True)
+    install('gguf==0.19.0', ignore=True, quiet=True)
+    install('hf_transfer==0.1.9', ignore=True, quiet=True)
+    install('nvidia-ml-py==13.615.71', ignore=True, quiet=True)
     install('ultralytics==8.4.67', ignore=True, quiet=True)
-    install('open-clip-torch', no_deps=True, quiet=True)
-    install('runai_model_streamer', ignore=True, quiet=True)
-    install('facexlib', ignore=True, quiet=True)
-    install('omegaconf', ignore=True, quiet=True)
+    install('open-clip-torch==4.3.0', no_deps=True, quiet=True)
+    install('runai_model_streamer==0.18.1', ignore=True, quiet=True)
+    install('facexlib==0.3.0', ignore=True, quiet=True)
+    install('omegaconf==2.4.0', ignore=True, quiet=True)
+    install('antlr4-python3-runtime==4.13.2', ignore=True, quiet=True)
     install('git+https://github.com/tencent-ailab/IP-Adapter.git', 'ip_adapter', ignore=True, quiet=True)
     # install('git+https://github.com/openai/CLIP.git', 'clip', quiet=True, no_build_isolation=True)
     ts('optional', t_start)
+
+
+def validate_requirements():
+    with open('requirements.txt', encoding='utf8') as f:
+        lines = [line.strip() for line in f.readlines() if line.strip() != '' and not line.startswith('#') and line is not None]
+        for line in lines:
+            if not installed(line, quiet=True) or args.reinstall:
+                if args.reinstall:
+                    log.trace(f'Install: package="{line}" reinstall')
+                # reinstall only the listed package - dependencies were handled by the bulk pass above and
+                # force-reinstalling them would replace the backend torch build with a cpu one from pypi
+                _res = install(line, reinstall=args.reinstall, no_deps=args.reinstall)
 
 
 def install_requirements():
     t_start = time.time()
     if args.skip_requirements and not args.requirements:
         return
+    pr = None
     if args.profile:
         pr = cProfile.Profile()
         pr.enable()
@@ -1565,24 +1610,19 @@ def install_requirements():
         quick_allowed = False
         log.info('Install requirements: this may take a while...')
         pip('install -r requirements.txt')
-    if args.optional:
-        install_optional()
+    else:
+        validate_requirements()
     log.info('Install: verifying requirements')
     if args.new:
         log.debug('Install: flag=new')
-    with open('requirements.txt', encoding='utf8') as f:
-        lines = [line.strip() for line in f.readlines() if line.strip() != '' and not line.startswith('#') and line is not None]
-        for line in lines:
-            if not installed(line, quiet=True) or args.reinstall:
-                if args.reinstall:
-                    log.trace(f'Install: package="{line}" reinstall')
-                # reinstall only the listed package - dependencies were handled by the bulk pass above and
-                # force-reinstalling them would replace the backend torch build with a cpu one from pypi
-                _res = install(line, reinstall=args.reinstall, no_deps=args.reinstall)
+    install_build()
     install_compel()
     install_pydantic()
     install_opencv()
-    if args.profile:
+    if args.optional:
+        install_optional()
+    validate_requirements()
+    if args.profile and pr:
         pr.disable()
         print_profile(pr, 'Requirements')
     ts('requirements', t_start)
@@ -1959,7 +1999,7 @@ def get_state():
     except Exception:
         pass
     try:
-        from concurrent.futures.thread import ThreadPoolExecutor
+        from modules.concurrency import get_executor
         from modules.paths import extensions_builtin_dir, extensions_dir
         extension_folders = [extensions_builtin_dir] if args.safe else [extensions_builtin_dir, extensions_dir]
         ext_dirs = []
@@ -1976,7 +2016,7 @@ def get_state():
             except Exception:
                 return ext, ''
 
-        with ThreadPoolExecutor(max_workers=min(len(ext_dirs), 8), thread_name_prefix='sdnext-git') as pool:
+        with get_executor(max_workers=min(len(ext_dirs), 8), thread_name_prefix='sdnext-git') as pool:
             for ext, commit in pool.map(_get_commit, ext_dirs):
                 if commit:
                     state['extensions'][ext] = commit
@@ -2053,6 +2093,7 @@ def parse_args(parser):
 
 def extensions_preload(parser):
     t_start = time.time()
+    pr = None
     if args.profile:
         pr = cProfile.Profile()
         pr.enable()
@@ -2071,7 +2112,7 @@ def extensions_preload(parser):
         log.debug(f'Extension preload: {preload_time}')
     except Exception:
         log.error('Error running extension preloading')
-    if args.profile:
+    if args.profile and pr:
         pr.disable()
         print_profile(pr, 'Preload')
     ts('preload', t_start)
@@ -2097,10 +2138,22 @@ def git_reset(folder='.'):
     ts('reset', t_start)
 
 
+def set_offline_mode():
+    """Set Hugging Face's process-wide policy before any model libraries are imported.
+
+    These libraries cache offline settings at import time, so changing the option
+    requires a process restart. Online mode preserves user-supplied offline flags.
+    """
+    if opts.get('offline_mode', False):
+        for key in hf_offline_environment:
+            os.environ[key] = '1'
+        log.info('Offline mode: Hugging Face network access disabled until restart')
+
+
 def read_options():
     t_start = time.time()
     global opts # pylint: disable=global-statement
-    if os.path.isfile(args.config):
+    if args.config and os.path.isfile(args.config):
         with open(args.config, encoding="utf8") as file:
             try:
                 opts = json.load(file)
@@ -2108,7 +2161,7 @@ def read_options():
                     opts = json.loads(opts)
             except Exception as e:
                 log.error(f'Error reading options file: {file} {e}')
-    if os.path.isfile(args.secrets):
+    if args.secrets and os.path.isfile(args.secrets):
         with open(args.secrets, encoding="utf8") as file:
             try:
                 secrets = json.load(file)

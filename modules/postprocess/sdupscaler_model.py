@@ -31,12 +31,18 @@ class UpscalerDiffusion(Upscaler):
             log.debug(f"Upscaler cached: type={scaler.name} model={path}")
             return self.models[path]
         else:
-            model = diffusers.DiffusionPipeline.from_pretrained(scaler.data_path, cache_dir=shared.opts.diffusers_dir, torch_dtype=devices.dtype)
+            model = diffusers.DiffusionPipeline.from_pretrained(scaler.data_path, cache_dir=shared.opts.diffusers_dir, torch_dtype=devices.dtype, local_files_only=shared.opts.offline_mode)
             if hasattr(model, "set_progress_bar_config"):
                 model.set_progress_bar_config(bar_format='Progress {rate_fmt}{postfix} {bar:15} {percentage:3.0f}% {n_fmt}/{total_fmt} {elapsed} {remaining} ' + '\x1b[38;5;71m' + 'Upscale', ncols=120, colour='#327fba')
             set_diffuser_options(model, vae=None, op='upscaler')
             self.models[path] = model
         return self.models[path]
+
+    def unload_model(self, path):
+        model = self.models.pop(path, None)
+        if model is not None:
+            model.to(devices.cpu)
+            devices.torch_gc(force=True)
 
     def callback(self, _step: int, _timestep: int, _latents: torch.FloatTensor):
         pass
@@ -68,8 +74,4 @@ class UpscalerDiffusion(Upscaler):
         model = model.to(devices.device)
         output = model(**args)
         image = output.images[0]
-        if shared.opts.upscaler_unload and selected_model in self.models:
-            del self.models[selected_model]
-            log.debug(f"Upscaler unloaded: type={self.name} model={selected_model}")
-            devices.torch_gc(force=True)
         return image
